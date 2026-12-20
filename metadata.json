@@ -1,0 +1,6 @@
+{
+  "name": "Threelender",
+  "description": "Three.js əsaslı brauzer 3D modelləşdirmə, heykəltəraşlıq, PBR material və animasiya studiyası.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
