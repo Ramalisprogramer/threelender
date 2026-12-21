@@ -193,6 +193,51 @@ test('keyframe interpolation and upsertKeyframe work accurately', () => {
   assert.equal(end.position[0], 10);
 });
 
+test('easing engine supports all presets, overshoot curves, custom bezier, and preserves easing on upsert', async () => {
+  const { EASING_PRESETS, evaluateEasing, evaluateCubicBezier, sampleEasingCurve } = await import('./easing');
+
+  for (const preset of EASING_PRESETS) {
+    assert.equal(evaluateEasing(0, preset.id), 0, `${preset.id}(0) should be 0`);
+    assert.equal(evaluateEasing(1, preset.id), 1, `${preset.id}(1) should be 1`);
+    const curve = sampleEasingCurve(preset.id, undefined, 24);
+    assert.ok(curve.length >= 3);
+    for (const [, y] of curve) {
+      assert.ok(Number.isFinite(y), `${preset.id} produced non-finite value`);
+    }
+  }
+
+  // Step holds start value until t === 1
+  assert.equal(evaluateEasing(0.5, 'step'), 0);
+  assert.equal(evaluateEasing(0.99, 'step'), 0);
+
+  // Overshoot curves exceed [0, 1]
+  assert.ok(evaluateEasing(0.65, 'easeOutBack') > 1.0);
+  assert.ok(evaluateEasing(0.35, 'easeInBack') < 0.0);
+  assert.ok(evaluateEasing(0.15, 'easeOutElastic') > 1.0);
+  assert.ok(evaluateEasing(0.3, 'easeOutElastic') < 1.0);
+  assert.ok(evaluateEasing(0.5, 'easeOutBounce') > 0.7);
+
+  // Custom cubic-bezier linear identity and overshoot
+  assert.ok(Math.abs(evaluateCubicBezier(0.37, [0, 0, 1, 1]) - 0.37) < 1e-4);
+  assert.ok(evaluateCubicBezier(0.5, [0.34, 1.56, 0.64, 1]) > 1.0);
+
+  // Per-keyframe easing is honored in sampleObjectTransformAtFrame and preserved on upsert
+  const scene = createPresetScene('cube');
+  const obj = scene.objects[0];
+  obj.keyframes = upsertKeyframe([], 1, [0, 0, 0], [0, 0, 0], [1, 1, 1], 'step');
+  obj.keyframes = upsertKeyframe(obj.keyframes, 21, [10, 0, 0], [0, 0, 0], [1, 1, 1]);
+  assert.equal(sampleObjectTransformAtFrame(obj, 15).position[0], 0);
+
+  // Updating transform at frame 1 without passing easing keeps 'step'
+  obj.keyframes = upsertKeyframe(obj.keyframes, 1, [2, 0, 0], [0, 0, 0], [1, 1, 1]);
+  assert.equal(obj.keyframes[0].easing, 'step');
+  assert.equal(sampleObjectTransformAtFrame(obj, 15).position[0], 2);
+
+  // Custom bezier segment updates position smoothly
+  obj.keyframes = upsertKeyframe(obj.keyframes, 1, [0, 0, 0], [0, 0, 0], [1, 1, 1], 'custom', [0.34, 1.56, 0.64, 1]);
+  assert.ok(sampleObjectTransformAtFrame(obj, 11).position[0] > 10);
+});
+
 test('HistoryManager handles undo and redo with bounded capacity', () => {
   const history = new HistoryManager<number>(3);
   history.push(1);

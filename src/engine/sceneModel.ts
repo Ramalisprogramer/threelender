@@ -1,4 +1,6 @@
 import type {
+  BezierControlPoints,
+  KeyframeEasingType,
   KeyframeTrackPoint,
   MaterialConfig,
   MaterialPreset,
@@ -12,6 +14,7 @@ import type {
   Vec3,
   WorldSettings,
 } from '../types/studio';
+import { DEFAULT_EASING, evaluateEasing } from './easing';
 
 export const SCENE_SCHEMA_VERSION = 1;
 export const STORAGE_KEY = 'forma3d_studio_scene_v1';
@@ -486,6 +489,8 @@ export function duplicateObject(obj: SceneObjectData): SceneObjectData {
       position: [...k.position] as Vec3,
       rotation: [...k.rotation] as Vec3,
       scale: [...k.scale] as Vec3,
+      easing: k.easing,
+      bezier: k.bezier ? ([...k.bezier] as BezierControlPoints) : undefined,
     })),
     customGeometry: obj.customGeometry
       ? {
@@ -497,10 +502,6 @@ export function duplicateObject(obj: SceneObjectData): SceneObjectData {
       : undefined,
     params: obj.params ? { ...obj.params } : undefined,
   };
-}
-
-function easeInOutQuad(t: number): number {
-  return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
 }
 
 function lerpVec3(a: Vec3, b: Vec3, t: number): Vec3 {
@@ -545,7 +546,7 @@ export function sampleObjectTransformAtFrame(
     const k1 = sorted[i + 1];
     if (frame >= k0.frame && frame <= k1.frame) {
       const span = Math.max(1e-6, k1.frame - k0.frame);
-      const t = easeInOutQuad((frame - k0.frame) / span);
+      const t = evaluateEasing((frame - k0.frame) / span, k0.easing ?? DEFAULT_EASING, k0.bezier);
       return {
         position: lerpVec3(k0.position, k1.position, t),
         rotation: lerpVec3(k0.rotation, k1.rotation, t),
@@ -566,15 +567,27 @@ export function upsertKeyframe(
   frame: number,
   position: Vec3,
   rotation: Vec3,
-  scale: Vec3
+  scale: Vec3,
+  easing?: KeyframeEasingType,
+  bezier?: BezierControlPoints
 ): KeyframeTrackPoint[] {
   const rounded = Math.round(frame);
+  const existing = keyframes.find((k) => k.frame === rounded);
   const next = keyframes.filter((k) => k.frame !== rounded);
+  const resolvedEasing = easing ?? existing?.easing;
+  const resolvedBezier =
+    bezier !== undefined
+      ? ([...bezier] as BezierControlPoints)
+      : resolvedEasing === 'custom' && existing?.bezier
+      ? ([...existing.bezier] as BezierControlPoints)
+      : undefined;
   next.push({
     frame: rounded,
     position: [...position] as Vec3,
     rotation: [...rotation] as Vec3,
     scale: [...scale] as Vec3,
+    ...(resolvedEasing ? { easing: resolvedEasing } : {}),
+    ...(resolvedBezier ? { bezier: resolvedBezier } : {}),
   });
   next.sort((a, b) => a.frame - b.frame);
   return next;

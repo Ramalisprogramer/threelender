@@ -37,6 +37,7 @@ export interface ViewportHandle {
   getExportScene: () => THREE.Group | null;
   getBaseGeometryForObject: (id: string) => THREE.BufferGeometry | null;
   getEffectiveGeometryForObject: (id: string) => THREE.BufferGeometry | null;
+  getLiveObjectTransform: (id: string) => { position: Vec3; rotation: Vec3; scale: Vec3 } | null;
 }
 
 interface Viewport3DProps {
@@ -142,6 +143,14 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
   // Store latest props in refs so the WebGL lifecycle mounts exactly once
   const propsRef = useRef(props);
   propsRef.current = props;
+
+  // Track objects manually moved/edited on the current frame so keyframes don't snap them back
+  const editedAtFrameRef = useRef<{ frame: number; ids: Set<string> }>({
+    frame: props.currentFrame,
+    ids: new Set(),
+  });
+  const prevFrameRef = useRef<number>(props.currentFrame);
+  const prevTransformSigRef = useRef<Map<string, string>>(new Map());
 
   // Imperative Three.js refs
   const engineRef = useRef<{
@@ -424,6 +433,16 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
 
     getEffectiveGeometryForObject(id: string) {
       return engineRef.current?.meshMap.get(id)?.geometry.clone() ?? null;
+    },
+
+    getLiveObjectTransform(id: string) {
+      const m = engineRef.current?.meshMap.get(id);
+      if (!m) return null;
+      return {
+        position: [m.position.x, m.position.y, m.position.z],
+        rotation: [m.rotation.x, m.rotation.y, m.rotation.z],
+        scale: [m.scale.x, m.scale.y, m.scale.z],
+      };
     },
   }));
 
@@ -862,9 +881,13 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
       const dragging = Boolean(ev.value);
       engState.isDraggingGizmo = dragging;
       controls.enabled = !dragging;
-      if (!dragging) {
-        const p = propsRef.current;
-        if (p.selectedId) {
+      const p = propsRef.current;
+      if (p.selectedId) {
+        if (editedAtFrameRef.current.frame !== p.currentFrame) {
+          editedAtFrameRef.current = { frame: p.currentFrame, ids: new Set() };
+        }
+        editedAtFrameRef.current.ids.add(p.selectedId);
+        if (!dragging) {
           const m = engState.meshMap.get(p.selectedId);
           if (m) {
             p.onObjectTransform(
@@ -1231,10 +1254,27 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
       mesh.castShadow = obj.castShadow && !eng.isSoftwareGl;
       mesh.receiveShadow = obj.receiveShadow && !eng.isSoftwareGl;
 
-      // Apply keyframe sample if object has keyframes and we're animating or scrubbing
+      // Detect frame change or playback start so keyframes re-drive animated objects
+      const frameChanged = prevFrameRef.current !== currentFrame;
+      if (frameChanged || isPlaying || editedAtFrameRef.current.frame !== currentFrame) {
+        editedAtFrameRef.current = { frame: currentFrame, ids: new Set() };
+      }
+
+      const transformSig = `${obj.position.join(',')}|${obj.rotation.join(',')}|${obj.scale.join(',')}`;
+      const prevSig = prevTransformSigRef.current.get(obj.id);
+      if (!frameChanged && !isPlaying && prevSig !== undefined && prevSig !== transformSig) {
+        editedAtFrameRef.current.ids.add(obj.id);
+      }
+      prevTransformSigRef.current.set(obj.id, transformSig);
+
+      // Apply keyframe sample unless the user just manually edited this object on the current frame
       if (!eng.isDraggingGizmo) {
+        const isManuallyEditedAtFrame =
+          !isPlaying &&
+          editedAtFrameRef.current.frame === currentFrame &&
+          editedAtFrameRef.current.ids.has(obj.id);
         const sampled =
-          obj.keyframes.length > 0 && (isPlaying || currentFrame !== 1)
+          obj.keyframes.length > 0 && (isPlaying || !isManuallyEditedAtFrame)
             ? sampleObjectTransformAtFrame(obj, currentFrame)
             : { position: obj.position, rotation: obj.rotation, scale: obj.scale };
         mesh.position.set(sampled.position[0], sampled.position[1], sampled.position[2]);
@@ -1261,6 +1301,7 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
     document.body.dataset.objects = String(objects.length);
     document.body.dataset.selected = selectedId ?? '';
 
+    prevFrameRef.current = currentFrame;
     syncOverlays();
     eng.requestRender();
   }, [

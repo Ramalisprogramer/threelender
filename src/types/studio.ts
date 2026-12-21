@@ -94,11 +94,38 @@ export interface MaterialConfig {
   normalMapFlipY?: boolean;
 }
 
+export type KeyframeEasingType =
+  | 'linear'
+  | 'step'
+  | 'easeInQuad'
+  | 'easeOutQuad'
+  | 'easeInOutQuad'
+  | 'easeInCubic'
+  | 'easeOutCubic'
+  | 'easeInOutCubic'
+  | 'easeInBack'
+  | 'easeOutBack'
+  | 'easeInOutBack'
+  | 'easeInElastic'
+  | 'easeOutElastic'
+  | 'easeInOutElastic'
+  | 'easeInBounce'
+  | 'easeOutBounce'
+  | 'easeInOutBounce'
+  | 'custom';
+
+/** Cubic bezier control points: [x1, y1, x2, y2], with x1/x2 in [0, 1] and y1/y2 allowed to overshoot. */
+export type BezierControlPoints = [number, number, number, number];
+
 export interface KeyframeTrackPoint {
   frame: number;
   position: Vec3;
   rotation: Vec3; // radians
   scale: Vec3;
+  /** Interpolation curve leaving this keyframe toward the next keyframe. Defaults to easeInOutQuad. */
+  easing?: KeyframeEasingType;
+  /** Used when easing is 'custom'. */
+  bezier?: BezierControlPoints;
 }
 
 export interface CustomGeometryData {

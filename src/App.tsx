@@ -22,7 +22,10 @@ import { localizeEngineMessage } from './i18n/engineStrings';
 import { localizeGeneratedCodeComments } from './i18n/codeComments';
 import { getCodeBuilderStrings } from './i18n/codeBuilderStrings';
 import { getPanelStrings } from './i18n/panelStrings';
+import { getGraphStrings } from './i18n/graphStrings';
 import type {
+  BezierControlPoints,
+  KeyframeEasingType,
   CameraPreset,
   CustomGeometryData,
   EditSubMode,
@@ -204,6 +207,7 @@ export default function App() {
     if (typeof window === 'undefined' || !window.matchMedia) return false;
     return window.matchMedia(portraitMediaQuery).matches;
   });
+  const [graphOpen, setGraphOpen] = useState<boolean>(false);
   const [zenMode, setZenMode] = useState<boolean>(false);
   const [toolsOpen, setToolsOpen] = useState<boolean>(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return true;
@@ -720,13 +724,20 @@ export default function App() {
     if (!selectedId) return;
     const obj = sceneDoc.objects.find((o) => o.id === selectedId);
     if (!obj) return;
+    const live = viewportRef.current?.getLiveObjectTransform(selectedId);
+    const pos = live?.position ?? obj.position;
+    const rot = live?.rotation ?? obj.rotation;
+    const sc = live?.scale ?? obj.scale;
     commitScene((prev) => ({
       ...prev,
       objects: prev.objects.map((o) =>
         o.id === selectedId
           ? {
               ...o,
-              keyframes: upsertKeyframe(o.keyframes, currentFrame, o.position, o.rotation, o.scale),
+              position: pos,
+              rotation: rot,
+              scale: sc,
+              keyframes: upsertKeyframe(o.keyframes, currentFrame, pos, rot, sc),
             }
           : o
       ),
@@ -749,6 +760,62 @@ export default function App() {
     }));
     showToast(`${t.toastKeyframeRemoved} ${currentFrame}`);
   }, [commitScene, currentFrame, selectedId, showToast, t.toastKeyframeRemoved]);
+
+  const handleUpdateSegmentEasing = useCallback(
+    (fromFrame: number, easing: KeyframeEasingType, bezier?: BezierControlPoints) => {
+      if (!selectedId) return;
+      const targetFrame = Math.round(fromFrame);
+      commitScene(
+        (prev) => ({
+          ...prev,
+          objects: prev.objects.map((o) => {
+            if (o.id !== selectedId) return o;
+            return {
+              ...o,
+              keyframes: o.keyframes.map((k) => {
+                if (k.frame !== targetFrame) return k;
+                const next = { ...k, easing };
+                if (bezier && easing === 'custom') {
+                  next.bezier = [...bezier] as BezierControlPoints;
+                } else if (easing !== 'custom') {
+                  delete next.bezier;
+                }
+                return next;
+              }),
+            };
+          }),
+        }),
+        easing !== 'custom'
+      );
+    },
+    [commitScene, selectedId]
+  );
+
+  const handleApplyEasingToAll = useCallback(
+    (easing: KeyframeEasingType, bezier?: BezierControlPoints) => {
+      if (!selectedId) return;
+      commitScene((prev) => ({
+        ...prev,
+        objects: prev.objects.map((o) => {
+          if (o.id !== selectedId) return o;
+          return {
+            ...o,
+            keyframes: o.keyframes.map((k) => {
+              const next = { ...k, easing };
+              if (bezier && easing === 'custom') {
+                next.bezier = [...bezier] as BezierControlPoints;
+              } else if (easing !== 'custom') {
+                delete next.bezier;
+              }
+              return next;
+            }),
+          };
+        }),
+      }));
+      showToast(getGraphStrings(lang).toastEasingAppliedAll);
+    },
+    [commitScene, lang, selectedId, showToast]
+  );
 
   // Preset & File IO
   const handleLoadPreset = useCallback(
@@ -2390,9 +2457,11 @@ export default function App() {
           fps={sceneDoc.fps}
           playing={isPlaying}
           collapsed={timelineCollapsed}
+          graphOpen={graphOpen}
           hasSelection={Boolean(selectedId)}
           keyframes={selectedObj?.keyframes ?? []}
           onToggleCollapse={() => setTimelineCollapsed((c) => !c)}
+          onToggleGraph={() => setGraphOpen((g) => !g)}
           onSetFrame={setCurrentFrame}
           onTogglePlay={() => setIsPlaying((p) => !p)}
           onSetEndFrame={(end) =>
@@ -2400,6 +2469,8 @@ export default function App() {
           }
           onAddKeyframe={handleAddKeyframe}
           onRemoveKeyframe={handleRemoveKeyframe}
+          onUpdateSegmentEasing={handleUpdateSegmentEasing}
+          onApplyEasingToAll={handleApplyEasingToAll}
         />
       )}
 
