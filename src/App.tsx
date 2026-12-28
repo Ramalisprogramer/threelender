@@ -117,7 +117,9 @@ import { TlndrExportModal } from './components/TlndrExportModal';
 import {
   clearRecents,
   loadRecents,
+  loadRecentTlndrBlob,
   recordRecent,
+  saveRecentTlndrBlob,
   type RecentProjectEntry,
 } from './engine/recents';
 import { getFeatureStrings } from './i18n/featureStrings';
@@ -1748,15 +1750,15 @@ export default function App() {
             }, 40);
           }
           const kb = (decoded.stats.compressedBytes / 1024).toFixed(1);
-          setRecents(
-            recordRecent({
-              name: decoded.doc.name,
-              fileName: file.name,
-              kind: 'tlndr',
-              objectCount: decoded.doc.objects.length,
-              sizeBytes: decoded.stats.compressedBytes,
-            })
-          );
+          const rec = recordRecent({
+            name: decoded.doc.name,
+            fileName: file.name,
+            kind: 'tlndr',
+            objectCount: decoded.doc.objects.length,
+            sizeBytes: decoded.stats.compressedBytes,
+          });
+          setRecents(rec.updated);
+          void saveRecentTlndrBlob(rec.activeId, buf);
           showToast(
             lang === 'az'
               ? `${decoded.doc.name}.tlndr yükləndi (${decoded.doc.objects.length} obyekt · ${kb} KB)`
@@ -3173,8 +3175,40 @@ export default function App() {
           onImportZipClick={() => zipInputRef.current?.click()}
           recents={recents}
           onOpenRecent={(entry) => {
-            showToast(`${entry.fileName || entry.name}: ${getFeatureStrings(lang).recentsReopenHint}`);
-            fileInputRef.current?.click();
+            void (async () => {
+              const savedBuf = await loadRecentTlndrBlob(entry.id);
+              if (savedBuf) {
+                try {
+                  const decoded = await decodeTlndr(savedBuf);
+                  pendingDragSnapshotRef.current = null;
+                  historyRef.current.clear();
+                  forceHistoryTick((t) => t + 1);
+                  sceneDocRef.current = decoded.doc;
+                  setSceneDoc(decoded.doc);
+                  setCurrentFrame(decoded.doc.startFrame);
+                  setIsPlaying(false);
+                  setSelectedId(decoded.doc.objects[0]?.id ?? null);
+                  setMode('object');
+                  if (decoded.camera) {
+                    const cam = decoded.camera;
+                    window.setTimeout(() => {
+                      viewportRef.current?.applyCameraState(cam.position, cam.target, cam.fov);
+                    }, 40);
+                  }
+                  const kb = (decoded.stats.compressedBytes / 1024).toFixed(1);
+                  showToast(
+                    lang === 'az'
+                      ? `${decoded.doc.name}.tlndr açıldı (${decoded.doc.objects.length} obyekt · ${kb} KB)`
+                      : `${decoded.doc.name}.tlndr opened (${decoded.doc.objects.length} objects · ${kb} KB)`
+                  );
+                  return;
+                } catch {
+                  // Fall through to file picker hint
+                }
+              }
+              showToast(`${entry.fileName || entry.name}: ${getFeatureStrings(lang).recentsReopenHint}`);
+              fileInputRef.current?.click();
+            })();
           }}
           onClearRecents={() => setRecents(clearRecents())}
           onExportGLB={() => void handleExportGLB()}

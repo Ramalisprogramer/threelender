@@ -52,19 +52,20 @@ export function saveRecents(entries: RecentProjectEntry[]): void {
 
 export function recordRecent(
   entry: Omit<RecentProjectEntry, 'id' | 'openedAt'>
-): RecentProjectEntry[] {
+): { updated: RecentProjectEntry[]; activeId: string } {
   const key = (entry.fileName || entry.name).trim().toLowerCase();
   const existing = loadRecents().filter(
     (item) => (item.fileName || item.name).trim().toLowerCase() !== key
   );
+  const activeId = `${key}-${Date.now()}`;
   const next: RecentProjectEntry = {
     ...entry,
-    id: `${key}-${Date.now()}`,
+    id: activeId,
     openedAt: Date.now(),
   };
   const updated = [next, ...existing].slice(0, MAX_RECENTS);
   saveRecents(updated);
-  return updated;
+  return { updated, activeId };
 }
 
 export function clearRecents(): RecentProjectEntry[] {
@@ -75,7 +76,97 @@ export function clearRecents(): RecentProjectEntry[] {
       // Ignore storage errors
     }
   }
+  void deleteAllRecentTlndrBlobs();
   return [];
+}
+
+// IndexedDB storage for full `.tlndr` binary snapshots so Recents open instantaneously
+const IDB_NAME = 'threelender-recents-db';
+const IDB_STORE = 'tlndr-blobs';
+
+function openRecentsDb(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function saveRecentTlndrBlob(id: string, buffer: ArrayBuffer): Promise<void> {
+  const db = await openRecentsDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put(buffer.slice(0), id);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+}
+
+export async function loadRecentTlndrBlob(id: string): Promise<ArrayBuffer | null> {
+  const db = await openRecentsDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(id);
+      req.onsuccess = () => {
+        db.close();
+        resolve(req.result instanceof ArrayBuffer ? req.result : null);
+      };
+      req.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+    } catch {
+      db.close();
+      resolve(null);
+    }
+  });
+}
+
+export async function deleteAllRecentTlndrBlobs(): Promise<void> {
+  const db = await openRecentsDb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).clear();
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
 }
 
 export function formatRelativeTime(timestamp: number, isAz: boolean): string {
