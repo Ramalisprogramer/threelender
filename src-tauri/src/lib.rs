@@ -252,6 +252,31 @@ fn spawn_mcp_http_server() {
     });
 }
 
+#[tauri::command]
+fn tlndr_brotli_compress(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    if bytes.is_empty() || bytes.len() > MAX_STARTUP_FILE_BYTES as usize {
+        return Err("INVALID_SIZE".to_string());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut params = brotli::enc::BrotliEncoderParams::default();
+    params.quality = 11;
+    params.lgwin = 22;
+    brotli::BrotliCompress(&mut bytes.as_slice(), &mut out, &params)
+        .map_err(|e| format!("BROTLI_COMPRESS_ERROR:{e}"))?;
+    Ok(out)
+}
+
+#[tauri::command]
+fn tlndr_brotli_decompress(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    if bytes.is_empty() || bytes.len() > MAX_STARTUP_FILE_BYTES as usize {
+        return Err("INVALID_SIZE".to_string());
+    }
+    let mut out = Vec::new();
+    brotli::BrotliDecompress(&mut bytes.as_slice(), &mut out)
+        .map_err(|e| format!("BROTLI_DECOMPRESS_ERROR:{e}"))?;
+    Ok(out)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let startup_path = find_startup_tlndr_arg();
@@ -261,7 +286,11 @@ pub fn run() {
         .manage(StartupFileState {
             path: Mutex::new(startup_path),
         })
-        .invoke_handler(tauri::generate_handler![take_startup_tlndr])
+        .invoke_handler(tauri::generate_handler![
+            take_startup_tlndr,
+            tlndr_brotli_compress,
+            tlndr_brotli_decompress
+        ])
         .run(tauri::generate_context!())
         .expect("error while running Threelender desktop application");
 }

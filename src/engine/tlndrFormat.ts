@@ -372,7 +372,8 @@ function encodeKeyframesBinary(kfs: Keyframe[], useHalfFloat = false): Uint8Arra
         k.scale[0], k.scale[1], k.scale[2],
       ];
       for (let c = 0; c < 9; c++) {
-        view.setUint16(f16Base + c * f16Stride + i * 2, THREE.DataUtils.toHalfFloat(vals[c]), true);
+        const clamped = Math.max(-65504, Math.min(65504, Number.isFinite(vals[c]) ? vals[c] : 0));
+        view.setUint16(f16Base + c * f16Stride + i * 2, THREE.DataUtils.toHalfFloat(clamped), true);
       }
       const eIdx = EASING_TABLE.indexOf(k.easing ?? 'easeInOutQuad');
       out[easeBase + i] = eIdx >= 0 ? eIdx : 4;
@@ -530,6 +531,29 @@ function binaryToDataUrl(bytes: Uint8Array, mime: string): string {
     bin += String.fromCharCode(...slice);
   }
   return `data:${mime};base64,${btoa(bin)}`;
+}
+
+async function compressBrotliViaTauri(data: Uint8Array): Promise<Uint8Array | null> {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return null;
+  try {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const out = await invoke<number[]>('tlndr_brotli_compress', { bytes: Array.from(data) });
+    if (Array.isArray(out) && out.length > 0 && out.length < data.byteLength) {
+      return new Uint8Array(out);
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function decompressBrotliViaTauri(data: Uint8Array): Promise<Uint8Array> {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
+    throw new Error('TLNDR_BROTLI_REQUIRES_DESKTOP');
+  }
+  const { invoke } = await import('@tauri-apps/api/core');
+  const out = await invoke<number[]>('tlndr_brotli_decompress', { bytes: Array.from(data) });
+  return new Uint8Array(out);
 }
 
 async function compressDeflateRaw(data: Uint8Array): Promise<{ compressed: boolean; bytes: Uint8Array }> {
@@ -1280,12 +1304,22 @@ export async function encodeTlndr(
     writePos += chunk.byteLength;
   }
 
-  const { compressed, bytes: bodyBytes } = await compressDeflateRaw(payload);
+  let compFlag = 0;
+  let bodyBytes: Uint8Array;
+  const brotliBytes = level === 'super' ? await compressBrotliViaTauri(payload) : null;
+  if (brotliBytes) {
+    compFlag = 2;
+    bodyBytes = brotliBytes;
+  } else {
+    const def = await compressDeflateRaw(payload);
+    compFlag = def.compressed ? 1 : 0;
+    bodyBytes = def.bytes;
+  }
   const out = new Uint8Array(12 + bodyBytes.byteLength);
   const headerView = new DataView(out.buffer);
   headerView.setUint32(0, TLNDR_MAGIC, true);
   headerView.setUint16(4, TLNDR_VERSION, true);
-  headerView.setUint16(6, compressed ? 1 : 0, true);
+  headerView.setUint16(6, compFlag, true);
   headerView.setUint32(8, uncompressedLen, true);
   out.set(bodyBytes, 12);
 
@@ -1331,7 +1365,11 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
 
   const rawBody = new Uint8Array(buffer, 12);
   const payload =
-    compFlag === 1 ? await decompressDeflateRaw(rawBody) : rawBody;
+    compFlag === 2
+      ? await decompressBrotliViaTauri(rawBody)
+      : compFlag === 1
+      ? await decompressDeflateRaw(rawBody)
+      : rawBody;
   if (payload.byteLength < 8 || payload.byteLength > MAX_TLNDR_UNCOMPRESSED_BYTES) {
     throw new Error('TLNDR_CORRUPT_PAYLOAD');
   }
@@ -1506,7 +1544,7 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
       typeof kfByteLength === 'number' &&
       kfCount > 0
         ? decodeKeyframesBinary(readSlice(kfOffset, kfByteLength), kfCount, kfEnc === 'f16')
-        : objRest.keyframes;
+        : (objRest.keyframes ?? []);
     const restoredGeo =
       Array.isArray(boxParts) && boxParts.length > 0
         ? reconstructWithBoxParts(boxParts, geoRef)
@@ -1521,6 +1559,11 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
         : undefined;
     return {
       ...objRest,
+      rotation: objRest.rotation ?? [0, 0, 0],
+      scale: objRest.scale ?? [1, 1, 1],
+      visible: objRest.visible ?? true,
+      locked: objRest.locked ?? false,
+      modifiers: objRest.modifiers ?? [],
       keyframes: restoredKeyframes,
       material: {
         ...(matRest as MaterialConfig),
