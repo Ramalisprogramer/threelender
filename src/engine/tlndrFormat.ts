@@ -17,6 +17,7 @@ import type {
   KeyframeEasingType as EasingPreset,
   KeyframeTrackPoint as Keyframe,
   MaterialConfig,
+  SceneAudioTrack,
   SceneDocument,
   SceneGroupData,
   SceneLightData,
@@ -132,6 +133,10 @@ interface TlndrWorldManifest extends Omit<WorldSettings, 'skyImageDataUrl'> {
   skyAssetIndex?: number;
 }
 
+interface TlndrAudioTrackManifest extends Omit<SceneAudioTrack, 'dataUrl'> {
+  assetIndex: number;
+}
+
 interface TlndrManifest {
   format: 'threelender-tlndr';
   version: number;
@@ -144,6 +149,7 @@ interface TlndrManifest {
   lights: SceneLightData[];
   groups?: SceneGroupData[];
   cameraKeyframes?: CameraKeyframe[];
+  audioTracks?: TlndrAudioTrackManifest[];
   camera?: TlndrCameraSnapshot;
   materials?: TlndrMaterialEntry[];
   objects: TlndrObjectManifest[];
@@ -920,6 +926,18 @@ export async function encodeTlndr(
     };
   });
 
+  // Audio tracks stored in the deduplicated raw binary asset pool (zero Base64 overhead)
+  const audioTrackManifests: TlndrAudioTrackManifest[] = [];
+  if (Array.isArray(doc.audioTracks) && doc.audioTracks.length > 0) {
+    for (const tr of doc.audioTracks) {
+      const assetIndex = registerAsset(tr.dataUrl);
+      if (assetIndex !== undefined) {
+        const { dataUrl: _dataUrl, ...rest } = tr;
+        audioTrackManifests.push({ ...rest, assetIndex });
+      }
+    }
+  }
+
   const manifest: TlndrManifest = {
     format: 'threelender-tlndr',
     version: doc.version || SCENE_SCHEMA_VERSION,
@@ -934,6 +952,7 @@ export async function encodeTlndr(
     ...(doc.cameraKeyframes && doc.cameraKeyframes.length > 0
       ? { cameraKeyframes: doc.cameraKeyframes }
       : {}),
+    ...(audioTrackManifests.length > 0 ? { audioTracks: audioTrackManifests } : {}),
     ...(camera ? { camera } : {}),
     ...(level === 'super' && materialsTable.length > 0 ? { materials: materialsTable } : {}),
     objects: objectManifests,
@@ -1193,6 +1212,17 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
     };
   });
 
+  const restoredAudioTracks: SceneAudioTrack[] = [];
+  if (Array.isArray(manifest.audioTracks)) {
+    for (const tr of manifest.audioTracks) {
+      const dataUrl = getAssetDataUrl(tr.assetIndex);
+      if (dataUrl) {
+        const { assetIndex: _idx, ...rest } = tr;
+        restoredAudioTracks.push({ ...rest, dataUrl });
+      }
+    }
+  }
+
   const doc: SceneDocument = {
     version: manifest.version || SCENE_SCHEMA_VERSION,
     name: manifest.name || 'Threelender Scene',
@@ -1208,6 +1238,7 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
     ...(manifest.cameraKeyframes && manifest.cameraKeyframes.length > 0
       ? { cameraKeyframes: manifest.cameraKeyframes }
       : {}),
+    ...(restoredAudioTracks.length > 0 ? { audioTracks: restoredAudioTracks } : {}),
   };
 
   return {
