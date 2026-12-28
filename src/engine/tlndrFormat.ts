@@ -194,9 +194,10 @@ function encodeDelta16SoA(qPos: Uint16Array, vertCount: number): Uint8Array {
     let prev = 0;
     for (let i = 0; i < vertCount; i++) {
       const val = qPos[i * 3 + axis];
-      const delta = val - prev;
+      // Wrap delta into signed 16-bit [-32768, 32767] so zigzagEncode is 100% bijective in uint16
+      const d16 = ((val - prev) << 16) >> 16;
       prev = val;
-      const zz = zigzagEncode(delta) & 0xffff;
+      const zz = ((d16 << 1) ^ (d16 >> 31)) & 0xffff;
       out[hiPos++] = (zz >>> 8) & 0xff;
       out[loPos++] = zz & 0xff;
     }
@@ -212,9 +213,8 @@ function decodeDelta16SoA(bytes: Uint8Array, vertCount: number): Uint16Array {
     let prev = 0;
     for (let i = 0; i < vertCount; i++) {
       const zz = ((bytes[hiPos++] << 8) | bytes[loPos++]) & 0xffff;
-      // Signed 16-bit delta via zigzag
-      const delta = (zz & 1) ? -((zz + 1) >>> 1) : (zz >>> 1);
-      const val = (prev + delta) & 0xffff;
+      const d16 = (zz >>> 1) ^ -(zz & 1);
+      const val = (prev + d16) & 0xffff;
       prev = val;
       out[i * 3 + axis] = val;
     }
