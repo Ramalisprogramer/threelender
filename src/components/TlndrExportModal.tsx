@@ -71,6 +71,9 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
   };
   const [level, setLevel] = useState<TlndrOptimizationLevel>('super');
   const [includeCamera, setIncludeCamera] = useState(true);
+  const [recomputeNormals, setRecomputeNormals] = useState(false);
+  const [halfFloatKeyframes, setHalfFloatKeyframes] = useState(false);
+  const [quant12Positions, setQuant12Positions] = useState(false);
   const [fileName, setFileName] = useState(defaultFileName);
   const [preview, setPreview] = useState<TlndrEncodeResult | null>(null);
   const [computing, setComputing] = useState(false);
@@ -89,6 +92,9 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
     const timer = window.setTimeout(() => {
       void encodeTlndr(sceneDoc, includeCamera ? liveCamera : undefined, {
         optimizationLevel: level,
+        recomputeNormals,
+        halfFloatKeyframes,
+        quant12Positions,
       })
         .then((res) => {
           if (!cancelled) {
@@ -107,7 +113,7 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [open, sceneDoc, liveCamera, includeCamera, level]);
+  }, [open, sceneDoc, liveCamera, includeCamera, level, recomputeNormals, halfFloatKeyframes, quant12Positions]);
 
   if (!open) return null;
 
@@ -271,6 +277,37 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
               className="accent-[#e87a2e]"
             />
           </label>
+          {level === 'super' && (
+            <div className="space-y-1.5 border-t border-[#262a33] pt-2">
+              <label className="flex items-center justify-between text-[11px] text-[#b5bcc8] cursor-pointer">
+                <span>{isAz ? 'Normalları sil (açanda yenidən hesabla)' : 'Drop normals (recompute on load)'}</span>
+                <input
+                  type="checkbox"
+                  checked={recomputeNormals}
+                  onChange={(e) => setRecomputeNormals(e.target.checked)}
+                  className="accent-[#e87a2e]"
+                />
+              </label>
+              <label className="flex items-center justify-between text-[11px] text-[#b5bcc8] cursor-pointer">
+                <span>{isAz ? 'Float16 keyframe-lər (yarı həcm)' : 'Float16 keyframes (half size)'}</span>
+                <input
+                  type="checkbox"
+                  checked={halfFloatKeyframes}
+                  onChange={(e) => setHalfFloatKeyframes(e.target.checked)}
+                  className="accent-[#e87a2e]"
+                />
+              </label>
+              <label className="flex items-center justify-between text-[11px] text-[#b5bcc8] cursor-pointer">
+                <span>{isAz ? 'Q12 pozisiyalar (Q16 əvəzinə 12-bit)' : 'Q12 positions (12-bit instead of Q16)'}</span>
+                <input
+                  type="checkbox"
+                  checked={quant12Positions}
+                  onChange={(e) => setQuant12Positions(e.target.checked)}
+                  className="accent-[#e87a2e]"
+                />
+              </label>
+            </div>
+          )}
         </div>
 
         <div className="flex items-center justify-end gap-2 border-t border-[#2e323b] bg-[#16181c] px-4 py-2.5">

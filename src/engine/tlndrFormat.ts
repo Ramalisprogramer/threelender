@@ -50,6 +50,12 @@ export const TLNDR_OPTIMIZATION_LEVELS: TlndrOptimizationLevel[] = [
 
 export interface TlndrEncodeOptions {
   optimizationLevel?: TlndrOptimizationLevel;
+  /** Optional: drop normal buffer and recompute smooth normals on decode */
+  recomputeNormals?: boolean;
+  /** Optional: encode keyframe transforms as IEEE-754 Float16 (half size) */
+  halfFloatKeyframes?: boolean;
+  /** Optional: quantize positions to 12-bit (0..4095) instead of 16-bit */
+  quant12Positions?: boolean;
 }
 
 export interface TlndrCameraSnapshot {
@@ -89,12 +95,14 @@ interface TlndrGeometryDesc {
   vertCount: number;
   posOffset: number;
   /** When present, positions are stored as Uint16 quantized inside [min, min + scale] instead of Float32 */
-  posQuant?: { min: Vec3; scale: Vec3 };
+  posQuant?: { min: Vec3; scale: Vec3; bits?: 12 | 16 };
   /** 'delta16-soa' = per-axis delta + zigzag + high/low byte-plane split (super mode) */
   posEnc?: 'delta16-soa';
   normOffset: number; // -1 if absent
   /** 'f32' = exact Float32 normals (lossless mode); omitted = Int8 quantized normals */
   normEnc?: 'f32';
+  /** When true and normOffset === -1, smooth normals are recomputed on decode */
+  recomputeNormals?: boolean;
   uvOffset: number; // -1 if absent
   colOffset: number; // -1 if absent
   /** 'palette' = RGB palette table + 1-byte per-vertex index (super mode, <= 256 unique colors) */
@@ -127,6 +135,8 @@ interface TlndrObjectManifest extends Omit<SceneObjectData, 'customGeometry' | '
   kfOffset?: number;
   kfCount?: number;
   kfByteLength?: number;
+  /** 'f16' = IEEE-754 Float16 SoA keyframes (optional compact mode) */
+  kfEnc?: 'f16';
   /** Decomposed axis-aligned boxes [cx, cy, cz, sx, sy, sz][] (super mode logical compression) */
   boxParts?: [number, number, number, number, number, number][];
 }
@@ -341,14 +351,36 @@ function pruneRedundantKeyframes(kfs: Keyframe[]): Keyframe[] {
  * 10 Float32s + 1 Uint8 easing = 41 bytes, or only if no custom bezier).
  * Falls back to JSON when any keyframe has a custom bezier curve.
  */
-function encodeKeyframesBinary(kfs: Keyframe[]): Uint8Array | null {
+function encodeKeyframesBinary(kfs: Keyframe[], useHalfFloat = false): Uint8Array | null {
   if (kfs.length === 0) return null;
   for (const k of kfs) {
     if (k.bezier) return null;
   }
+  const n = kfs.length;
+  if (useHalfFloat) {
+    const out = new Uint8Array(n * 23);
+    const view = new DataView(out.buffer);
+    const f16Base = n * 4;
+    const f16Stride = n * 2;
+    const easeBase = f16Base + 9 * f16Stride;
+    for (let i = 0; i < n; i++) {
+      const k = kfs[i];
+      view.setFloat32(i * 4, k.frame, true);
+      const vals = [
+        k.position[0], k.position[1], k.position[2],
+        k.rotation[0], k.rotation[1], k.rotation[2],
+        k.scale[0], k.scale[1], k.scale[2],
+      ];
+      for (let c = 0; c < 9; c++) {
+        view.setUint16(f16Base + c * f16Stride + i * 2, THREE.DataUtils.toHalfFloat(vals[c]), true);
+      }
+      const eIdx = EASING_TABLE.indexOf(k.easing ?? 'easeInOutQuad');
+      out[easeBase + i] = eIdx >= 0 ? eIdx : 4;
+    }
+    return out;
+  }
   // Structure-of-Arrays (SoA) for much stronger DEFLATE compression:
   // frames (Float32[n]), px,py,pz, rx,ry,rz, sx,sy,sz (Float32[n] each), easing (Uint8[n])
-  const n = kfs.length;
   const out = new Uint8Array(n * 41);
   const view = new DataView(out.buffer);
   const stride = n * 4;
@@ -370,10 +402,28 @@ function encodeKeyframesBinary(kfs: Keyframe[]): Uint8Array | null {
   return out;
 }
 
-function decodeKeyframesBinary(bytes: Uint8Array, count: number): Keyframe[] {
+function decodeKeyframesBinary(bytes: Uint8Array, count: number, useHalfFloat = false): Keyframe[] {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const stride = count * 4;
   const out = new Array<Keyframe>(count);
+  if (useHalfFloat) {
+    const f16Base = count * 4;
+    const f16Stride = count * 2;
+    const easeBase = f16Base + 9 * f16Stride;
+    for (let i = 0; i < count; i++) {
+      const easingByte = bytes[easeBase + i] ?? 4;
+      const g = (c: number) =>
+        THREE.DataUtils.fromHalfFloat(view.getUint16(f16Base + c * f16Stride + i * 2, true));
+      out[i] = {
+        frame: view.getFloat32(i * 4, true),
+        position: [g(0), g(1), g(2)],
+        rotation: [g(3), g(4), g(5)],
+        scale: [g(6), g(7), g(8)],
+        easing: EASING_TABLE[easingByte] ?? 'easeInOutQuad',
+      };
+    }
+    return out;
+  }
+  const stride = count * 4;
   for (let i = 0; i < count; i++) {
     const easingByte = bytes[10 * stride + i] ?? 1;
     out[i] = {
@@ -856,6 +906,10 @@ export async function encodeTlndr(
 ): Promise<TlndrEncodeResult> {
   const level: TlndrOptimizationLevel = options?.optimizationLevel ?? 'lossless';
   const useQuantPos = level === 'maximum' || level === 'super';
+  const quantMax = options?.quant12Positions ? 4095 : 65535;
+  const quantBits: 12 | 16 = options?.quant12Positions ? 12 : 16;
+  const dropNormals = Boolean(options?.recomputeNormals && level !== 'lossless');
+  const useHalfFloatKf = Boolean(options?.halfFloatKeyframes && level === 'super');
 
   const binaryChunks: Uint8Array[] = [];
   let binCursor = 0;
@@ -915,7 +969,7 @@ export async function encodeTlndr(
 
     const vertCount = Math.floor(geo.positions.length / 3);
     let posOffset = 0;
-    let posQuant: { min: Vec3; scale: Vec3 } | undefined;
+    let posQuant: { min: Vec3; scale: Vec3; bits?: 12 | 16 } | undefined;
 
     if (useQuantPos && vertCount >= 3) {
       let minX = Infinity, minY = Infinity, minZ = Infinity;
@@ -939,9 +993,9 @@ export async function encodeTlndr(
         const x = Number.isFinite(geo.positions[i * 3]) ? geo.positions[i * 3] : 0;
         const y = Number.isFinite(geo.positions[i * 3 + 1]) ? geo.positions[i * 3 + 1] : 0;
         const z = Number.isFinite(geo.positions[i * 3 + 2]) ? geo.positions[i * 3 + 2] : 0;
-        qPos[i * 3] = Math.max(0, Math.min(65535, Math.round(((x - minX) / sx) * 65535)));
-        qPos[i * 3 + 1] = Math.max(0, Math.min(65535, Math.round(((y - minY) / sy) * 65535)));
-        qPos[i * 3 + 2] = Math.max(0, Math.min(65535, Math.round(((z - minZ) / sz) * 65535)));
+        qPos[i * 3] = Math.max(0, Math.min(quantMax, Math.round(((x - minX) / sx) * quantMax)));
+        qPos[i * 3 + 1] = Math.max(0, Math.min(quantMax, Math.round(((y - minY) / sy) * quantMax)));
+        qPos[i * 3 + 2] = Math.max(0, Math.min(quantMax, Math.round(((z - minZ) / sz) * quantMax)));
       }
       if (level === 'super') {
         const deltaBytes = encodeDelta16SoA(qPos, vertCount);
@@ -949,7 +1003,7 @@ export async function encodeTlndr(
       } else {
         posOffset = pushChunk(new Uint8Array(qPos.buffer));
       }
-      posQuant = { min: [minX, minY, minZ], scale: [sx, sy, sz] };
+      posQuant = { min: [minX, minY, minZ], scale: [sx, sy, sz], ...(quantBits === 12 ? { bits: 12 as const } : {}) };
       quantizedGeometries += 1;
     } else {
       const fPos = new Float32Array(vertCount * 3);
@@ -962,7 +1016,7 @@ export async function encodeTlndr(
 
     let normOffset = -1;
     let normEnc: 'f32' | undefined;
-    if (geo.normals && geo.normals.length === vertCount * 3) {
+    if (!dropNormals && geo.normals && geo.normals.length === vertCount * 3) {
       if (level === 'lossless') {
         const fNorm = new Float32Array(vertCount * 3);
         for (let i = 0; i < vertCount * 3; i++) {
@@ -1046,6 +1100,7 @@ export async function encodeTlndr(
       ...(posQuant && level === 'super' ? { posEnc: 'delta16-soa' as const } : {}),
       normOffset,
       ...(normEnc ? { normEnc } : {}),
+      ...(dropNormals ? { recomputeNormals: true } : {}),
       uvOffset,
       colOffset,
       ...(colEnc ? { colEnc, colPaletteCount } : {}),
@@ -1129,7 +1184,7 @@ export async function encodeTlndr(
     if (level === 'super') {
       const matIndex = registerMaterial(matEntry);
       const prunedKfs = pruneRedundantKeyframes(keyframes ?? []);
-      const kfBin = encodeKeyframesBinary(prunedKfs);
+      const kfBin = encodeKeyframesBinary(prunedKfs, useHalfFloatKf);
       if (kfBin) {
         const kfOffset = pushChunk(kfBin);
         return {
@@ -1138,6 +1193,7 @@ export async function encodeTlndr(
           kfOffset,
           kfCount: prunedKfs.length,
           kfByteLength: kfBin.byteLength,
+          ...(useHalfFloatKf ? { kfEnc: 'f16' as const } : {}),
           ...(geoIndex !== undefined ? { geoIndex } : {}),
           ...(boxParts && boxParts.length > 0 ? { boxParts } : {}),
           matIndex,
@@ -1325,12 +1381,13 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
           : new Uint16Array(
               posSlice.buffer.slice(posSlice.byteOffset, posSlice.byteOffset + posSlice.byteLength)
             );
-      const { min, scale } = gd.posQuant;
+      const { min, scale, bits } = gd.posQuant;
+      const denom = bits === 12 ? 4095 : 65535;
       positions = new Array<number>(gd.vertCount * 3);
       for (let i = 0; i < gd.vertCount; i++) {
-        positions[i * 3] = min[0] + (qPos[i * 3] / 65535) * scale[0];
-        positions[i * 3 + 1] = min[1] + (qPos[i * 3 + 1] / 65535) * scale[1];
-        positions[i * 3 + 2] = min[2] + (qPos[i * 3 + 2] / 65535) * scale[2];
+        positions[i * 3] = min[0] + (qPos[i * 3] / denom) * scale[0];
+        positions[i * 3 + 1] = min[1] + (qPos[i * 3 + 1] / denom) * scale[1];
+        positions[i * 3 + 2] = min[2] + (qPos[i * 3 + 2] / denom) * scale[2];
       }
     } else {
       const posSlice = readSlice(gd.posOffset, gd.vertCount * 3 * 4);
@@ -1400,6 +1457,16 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
       }
     }
 
+    if (!normals && gd.recomputeNormals) {
+      const tmp = deserializeGeometryData({ positions, indices });
+      tmp.computeVertexNormals();
+      const nAttr = tmp.getAttribute('normal');
+      if (nAttr) {
+        normals = Array.from(nAttr.array as Float32Array);
+      }
+      tmp.dispose();
+    }
+
     return {
       positions,
       ...(normals ? { normals } : {}),
@@ -1418,7 +1485,7 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
   };
 
   const objects: SceneObjectData[] = manifest.objects.map((mo) => {
-    const { geoIndex, matIndex, material, kfOffset, kfCount, kfByteLength, boxParts, ...objRest } = mo;
+    const { geoIndex, matIndex, material, kfOffset, kfCount, kfByteLength, kfEnc, boxParts, ...objRest } = mo;
     const matEntry: TlndrMaterialEntry | undefined =
       typeof matIndex === 'number' &&
       Array.isArray(manifest.materials) &&
@@ -1438,7 +1505,7 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
       typeof kfCount === 'number' &&
       typeof kfByteLength === 'number' &&
       kfCount > 0
-        ? decodeKeyframesBinary(readSlice(kfOffset, kfByteLength), kfCount)
+        ? decodeKeyframesBinary(readSlice(kfOffset, kfByteLength), kfCount, kfEnc === 'f16')
         : objRest.keyframes;
     const restoredGeo =
       Array.isArray(boxParts) && boxParts.length > 0
