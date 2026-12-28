@@ -1895,6 +1895,8 @@ export default function App() {
             commitScene((prev) => ({
               ...prev,
               objects: [...prev.objects, ...withKeyframes],
+              sourceScript: source,
+              sourceScriptName: file.name,
               ...(prepared.skyPatch ? { world: { ...prev.world, ...prepared.skyPatch } } : {}),
               ...(prepared.fps ? { fps: prepared.fps } : {}),
               ...(maxFrame > prev.endFrame ? { endFrame: maxFrame } : {}),

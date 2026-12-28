@@ -152,6 +152,9 @@ interface TlndrManifest {
   groups?: SceneGroupData[];
   cameraKeyframes?: CameraKeyframe[];
   audioTracks?: TlndrAudioTrackManifest[];
+  /** Embedded procedural Three.js source script (super mode) */
+  sourceScriptAssetIndex?: number;
+  sourceScriptName?: string;
   camera?: TlndrCameraSnapshot;
   materials?: TlndrMaterialEntry[];
   objects: TlndrObjectManifest[];
@@ -1169,6 +1172,19 @@ export async function encodeTlndr(
     }
   }
 
+  // Optional procedural source script stored raw in binary asset pool (super mode)
+  let sourceScriptAssetIndex: number | undefined;
+  if (level === 'super' && typeof doc.sourceScript === 'string' && doc.sourceScript.length > 0) {
+    const scriptBytes = new TextEncoder().encode(doc.sourceScript);
+    const byteOffset = pushChunk(scriptBytes);
+    sourceScriptAssetIndex = assets.length;
+    assets.push({
+      mime: 'text/javascript;charset=utf-8',
+      byteOffset,
+      byteLength: scriptBytes.byteLength,
+    });
+  }
+
   const manifest: TlndrManifest = {
     format: 'threelender-tlndr',
     version: doc.version || SCENE_SCHEMA_VERSION,
@@ -1184,6 +1200,9 @@ export async function encodeTlndr(
       ? { cameraKeyframes: doc.cameraKeyframes }
       : {}),
     ...(audioTrackManifests.length > 0 ? { audioTracks: audioTrackManifests } : {}),
+    ...(sourceScriptAssetIndex !== undefined
+      ? { sourceScriptAssetIndex, sourceScriptName: doc.sourceScriptName || 'scene.ts' }
+      : {}),
     ...(camera ? { camera } : {}),
     ...(level === 'super' && materialsTable.length > 0 ? { materials: materialsTable } : {}),
     objects: objectManifests,
@@ -1456,6 +1475,17 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
     }
   }
 
+  let restoredSourceScript: string | undefined;
+  if (
+    typeof manifest.sourceScriptAssetIndex === 'number' &&
+    manifest.sourceScriptAssetIndex >= 0 &&
+    manifest.sourceScriptAssetIndex < manifest.assets.length
+  ) {
+    const sDesc = manifest.assets[manifest.sourceScriptAssetIndex];
+    const sSlice = readSlice(sDesc.byteOffset, sDesc.byteLength);
+    restoredSourceScript = new TextDecoder().decode(sSlice);
+  }
+
   const doc: SceneDocument = {
     version: manifest.version || SCENE_SCHEMA_VERSION,
     name: manifest.name || 'Threelender Scene',
@@ -1472,6 +1502,9 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
       ? { cameraKeyframes: manifest.cameraKeyframes }
       : {}),
     ...(restoredAudioTracks.length > 0 ? { audioTracks: restoredAudioTracks } : {}),
+    ...(restoredSourceScript
+      ? { sourceScript: restoredSourceScript, sourceScriptName: manifest.sourceScriptName || 'scene.ts' }
+      : {}),
   };
 
   return {

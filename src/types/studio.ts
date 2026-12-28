@@ -311,6 +311,9 @@ export interface SceneDocument {
   cameraKeyframes?: CameraKeyframe[];
   /** Optional timeline audio tracks (global 2D mix, synced to FPS/frame playback) */
   audioTracks?: SceneAudioTrack[];
+  /** Optional embedded procedural Three.js script (used by .tlndr super mode) */
+  sourceScript?: string;
+  sourceScriptName?: string;
 }
 
 export interface MeshStats {
