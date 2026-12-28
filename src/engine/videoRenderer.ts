@@ -237,7 +237,8 @@ export function renderSequenceToVideo(
       return;
     }
 
-    const frameIntervalMs = Math.max(12, Math.round(1000 / fps));
+    const exactFrameMs = 1000 / fps;
+    const renderStartClock = performance.now();
     let idx = 0;
 
     const tick = () => {
@@ -277,8 +278,11 @@ export function renderSequenceToVideo(
         pct: Math.round((idx / totalFrames) * 100),
       });
 
+      const targetMs = renderStartClock + idx * exactFrameMs;
+      const delay = Math.max(0, targetMs - performance.now());
+
       if (idx >= totalFrames) {
-        // Hold final frame one tick so the last frame gets flushed cleanly into the stream
+        // Hold final frame until exact target duration so total length matches totalFrames / fps
         window.setTimeout(() => {
           if (settled) return;
           try {
@@ -286,12 +290,13 @@ export function renderSequenceToVideo(
           } catch (err) {
             fail(err);
           }
-        }, frameIntervalMs);
+        }, delay);
       } else {
-        window.setTimeout(tick, frameIntervalMs);
+        window.setTimeout(tick, delay);
       }
     };
 
-    window.setTimeout(tick, frameIntervalMs);
+    // Start frame 0 right away on the exact clock
+    window.setTimeout(tick, 0);
   });
 }
