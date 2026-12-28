@@ -71,6 +71,10 @@ export function recordRecent(
 export function clearRecents(): RecentProjectEntry[] {
   if (typeof window !== 'undefined' && window.localStorage) {
     try {
+      const existing = loadRecents();
+      for (const item of existing) {
+        window.localStorage.removeItem(`${BLOB_LS_PREFIX}${item.id}`);
+      }
       window.localStorage.removeItem(RECENTS_STORAGE_KEY);
     } catch {
       // Ignore storage errors
@@ -80,9 +84,28 @@ export function clearRecents(): RecentProjectEntry[] {
   return [];
 }
 
-// IndexedDB storage for full `.tlndr` binary snapshots so Recents open instantaneously
+// IndexedDB + localStorage fallback storage for full `.tlndr` binary snapshots
 const IDB_NAME = 'threelender-recents-db';
 const IDB_STORE = 'tlndr-blobs';
+const BLOB_LS_PREFIX = 'threelender.recent.blob.';
+const MAX_LS_BLOB_BYTES = 2 * 1024 * 1024; // 2 MB cap for localStorage fallback
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const CHUNK = 0x8000;
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode(...bytes.subarray(i, Math.min(i + CHUNK, bytes.length)));
+  }
+  return btoa(bin);
+}
+
+function base64ToArrayBuffer(b64: string): ArrayBuffer {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes.buffer;
+}
 
 function openRecentsDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
@@ -104,6 +127,15 @@ function openRecentsDb(): Promise<IDBDatabase | null> {
 }
 
 export async function saveRecentTlndrBlob(id: string, buffer: ArrayBuffer): Promise<void> {
+  // 1. Save to localStorage synchronously when compact (<= 2 MB) for instant offline access
+  if (typeof window !== 'undefined' && window.localStorage && buffer.byteLength <= MAX_LS_BLOB_BYTES) {
+    try {
+      window.localStorage.setItem(`${BLOB_LS_PREFIX}${id}`, arrayBufferToBase64(buffer));
+    } catch {
+      // Ignore quota errors gracefully; IndexedDB still stores it
+    }
+  }
+  // 2. Always persist to IndexedDB as well (supports large scenes)
   const db = await openRecentsDb();
   if (!db) return;
   return new Promise((resolve) => {
@@ -126,6 +158,16 @@ export async function saveRecentTlndrBlob(id: string, buffer: ArrayBuffer): Prom
 }
 
 export async function loadRecentTlndrBlob(id: string): Promise<ArrayBuffer | null> {
+  // 1. Check localStorage first (instant synchronous read)
+  if (typeof window !== 'undefined' && window.localStorage) {
+    try {
+      const b64 = window.localStorage.getItem(`${BLOB_LS_PREFIX}${id}`);
+      if (b64) return base64ToArrayBuffer(b64);
+    } catch {
+      // Fall back to IndexedDB
+    }
+  }
+  // 2. Fall back to IndexedDB
   const db = await openRecentsDb();
   if (!db) return null;
   return new Promise((resolve) => {

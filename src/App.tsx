@@ -501,6 +501,15 @@ export default function App() {
           }, 80);
         }
         const kb = (decoded.stats.compressedBytes / 1024).toFixed(1);
+        const rec = recordRecent({
+          name: decoded.doc.name,
+          fileName: payload.name,
+          kind: 'tlndr',
+          objectCount: decoded.doc.objects.length,
+          sizeBytes: decoded.stats.compressedBytes,
+        });
+        setRecents(rec.updated);
+        void saveRecentTlndrBlob(rec.activeId, ab);
         showToast(
           lang === 'az'
             ? `${payload.name} yükləndi (${decoded.doc.objects.length} obyekt · ${kb} KB)`
@@ -2262,6 +2271,15 @@ export default function App() {
       const base = resolveExportStem(fileNameStem, sceneDoc.name, lang);
       const fname = `${base}${TLNDR_EXTENSION}`;
       exportBinaryFile(result.buffer, fname, 'application/x-threelender');
+      const rec = recordRecent({
+        name: sceneDoc.name,
+        fileName: fname,
+        kind: 'tlndr',
+        objectCount: sceneDoc.objects.length,
+        sizeBytes: result.stats.compressedBytes,
+      });
+      setRecents(rec.updated);
+      void saveRecentTlndrBlob(rec.activeId, result.buffer);
       const kb = (result.stats.compressedBytes / 1024).toFixed(1);
       const rawJsonBytes = new TextEncoder().encode(serializeScene(sceneDoc)).byteLength;
       const savedPct =
@@ -3207,8 +3225,11 @@ export default function App() {
                   // Fall through to file picker hint
                 }
               }
-              showToast(`${entry.fileName || entry.name}: ${getFeatureStrings(lang).recentsReopenHint}`);
-              fileInputRef.current?.click();
+              showToast(
+                lang === 'az'
+                  ? `${entry.fileName || entry.name} lokal yaddaşda tapılmadı`
+                  : `${entry.fileName || entry.name} not found in local storage`
+              );
             })();
           }}
           onClearRecents={() => setRecents(clearRecents())}
