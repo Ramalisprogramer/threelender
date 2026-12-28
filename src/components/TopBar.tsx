@@ -4,7 +4,9 @@ import {
   Box,
   Camera,
   ChevronDown,
+  Clock,
   Code2,
+  Trash2,
   Download,
   FileJson,
   FolderOpen,
@@ -42,6 +44,8 @@ import { SUPPORTED_LANGUAGES } from '../i18n/translations';
 import { localizeEntityName, localizePrimitive } from '../i18n/names';
 import { getCodeBuilderStrings } from '../i18n/codeBuilderStrings';
 import { getPanelStrings } from '../i18n/panelStrings';
+import { getFeatureStrings } from '../i18n/featureStrings';
+import { formatRelativeTime, type RecentProjectEntry } from '../engine/recents';
 
 interface TopBarProps {
   sceneName: string;
@@ -66,6 +70,9 @@ interface TopBarProps {
   onSaveLocal: () => void;
   onImportClick: () => void;
   onImportZipClick: () => void;
+  recents?: RecentProjectEntry[];
+  onOpenRecent?: (entry: RecentProjectEntry) => void;
+  onClearRecents?: () => void;
   onExportGLB: () => void;
   onExportOBJ: () => void;
   onExportOBJMTL: () => void;
@@ -145,6 +152,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   onSaveLocal,
   onImportClick,
   onImportZipClick,
+  recents = [],
+  onOpenRecent,
+  onClearRecents,
   onExportGLB,
   onExportOBJ,
   onExportOBJMTL,
@@ -169,6 +179,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 }) => {
   const { lang, setLang, t } = useI18n();
   const ps = getPanelStrings(lang);
+  const fs = getFeatureStrings(lang);
   const [openMenu, setOpenMenu] = useState<'file' | 'add' | 'view' | 'lang' | null>(null);
   const [isDraggingAddShape, setIsDraggingAddShape] = useState(false);
   const [langQuery, setLangQuery] = useState('');
@@ -316,6 +327,44 @@ export const TopBar: React.FC<TopBarProps> = ({
                 <Archive className="h-3.5 w-3.5 text-[#e87a2e]" /> {t.importZip}
               </button>
               <div className="my-1 border-t border-[#30343d]" />
+              <div className="flex items-center justify-between px-3 py-1">
+                <span className="flex items-center gap-1.5 text-[10px] font-medium text-[#7e8592]">
+                  <Clock className="h-3 w-3" /> {fs.recentsSection}
+                </span>
+                {recents.length > 0 && onClearRecents && (
+                  <button
+                    type="button"
+                    title={fs.recentsClear}
+                    onClick={() => onClearRecents()}
+                    className="rounded p-0.5 text-[#7e8592] hover:bg-[#2a2e37] hover:text-[#eceef2] cursor-pointer"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+              {recents.length === 0 ? (
+                <div className="px-3 py-1.5 text-[11px] text-[#6d7482]">{fs.recentsEmpty}</div>
+              ) : (
+                <div className="max-h-36 overflow-y-auto studio-scroll">
+                  {recents.slice(0, 8).map((entry) => (
+                    <button
+                      key={entry.id}
+                      type="button"
+                      className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-[11px] text-[#c8cdd6] hover:bg-[#2a2e37] hover:text-[#eceef2] cursor-pointer"
+                      onClick={() => {
+                        onOpenRecent?.(entry);
+                        setOpenMenu(null);
+                      }}
+                    >
+                      <span className="min-w-0 flex-1 truncate">{entry.fileName || entry.name}</span>
+                      <span className="shrink-0 text-[10px] text-[#7e8592]">
+                        {entry.objectCount} {fs.recentsObjectsUnit} · {formatRelativeTime(entry.openedAt, lang === 'az')}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              <div className="my-1 border-t border-[#30343d]" />
               <div className="px-3 py-1 text-[10px] font-medium text-[#7e8592]">{t.exportSection}</div>
               <button
                 type="button"
@@ -327,7 +376,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 }}
               >
                 <Sparkles className="h-3.5 w-3.5 text-[#e87a2e]" />{' '}
-                {lang === 'az' ? 'Threelender Layihə (.tlndr) ★' : 'Threelender Native (.tlndr) ★'}
+                {fs.exportTlndrMenu}
               </button>
               <button
                 type="button"
@@ -463,13 +512,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                     }}
                   >
                     <Shapes className="h-3.5 w-3.5 text-[#e87a2e]" />
-                    {lang === 'az'
-                      ? shapesOpen
-                        ? 'Fiqurlar Panelini Bağla'
-                        : 'Həndəsi Fiqurlar Paneli (Dart & At)'
-                      : shapesOpen
-                      ? 'Hide Shapes Panel'
-                      : 'Geometric Shapes Panel (Drag & Drop)'}
+                    {shapesOpen ? fs.shapesToggleClose : fs.shapesToggleOpen}
                   </button>
                   <div className="my-1 border-t border-[#30343d]" />
                 </>

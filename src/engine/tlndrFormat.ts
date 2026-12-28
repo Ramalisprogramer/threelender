@@ -14,6 +14,8 @@ import * as THREE from 'three';
 import type {
   CameraKeyframe,
   CustomGeometryData,
+  KeyframeEasingType as EasingPreset,
+  KeyframeTrackPoint as Keyframe,
   MaterialConfig,
   SceneDocument,
   SceneGroupData,
@@ -87,12 +89,21 @@ interface TlndrGeometryDesc {
   posOffset: number;
   /** When present, positions are stored as Uint16 quantized inside [min, min + scale] instead of Float32 */
   posQuant?: { min: Vec3; scale: Vec3 };
+  /** 'delta16-soa' = per-axis delta + zigzag + high/low byte-plane split (super mode) */
+  posEnc?: 'delta16-soa';
   normOffset: number; // -1 if absent
+  /** 'f32' = exact Float32 normals (lossless mode); omitted = Int8 quantized normals */
+  normEnc?: 'f32';
   uvOffset: number; // -1 if absent
   colOffset: number; // -1 if absent
+  /** 'palette' = RGB palette table + 1-byte per-vertex index (super mode, <= 256 unique colors) */
+  colEnc?: 'palette';
+  colPaletteCount?: number;
   idxOffset: number; // -1 if absent
   idxType: 0 | 1 | 2; // 0=none, 1=Uint16, 2=Uint32
   idxCount: number;
+  /** 'delta-varint' = zigzag delta + LEB128 varint encoded indices (super mode) */
+  idxEnc?: 'delta-varint';
 }
 
 interface TlndrAssetDesc {
@@ -101,12 +112,20 @@ interface TlndrAssetDesc {
   byteLength: number;
 }
 
+type TlndrMaterialEntry = Omit<MaterialConfig, 'mapDataUrl' | 'normalMapDataUrl'> & {
+  mapAssetIndex?: number;
+  normalMapAssetIndex?: number;
+};
+
 interface TlndrObjectManifest extends Omit<SceneObjectData, 'customGeometry' | 'material'> {
   geoIndex?: number;
-  material: Omit<MaterialConfig, 'mapDataUrl' | 'normalMapDataUrl'> & {
-    mapAssetIndex?: number;
-    normalMapAssetIndex?: number;
-  };
+  /** Index into manifest.materials[] (super mode deduplication) */
+  matIndex?: number;
+  material?: TlndrMaterialEntry;
+  /** Binary keyframe table reference (super mode) */
+  kfOffset?: number;
+  kfCount?: number;
+  kfByteLength?: number;
 }
 
 interface TlndrWorldManifest extends Omit<WorldSettings, 'skyImageDataUrl'> {
@@ -126,9 +145,247 @@ interface TlndrManifest {
   groups?: SceneGroupData[];
   cameraKeyframes?: CameraKeyframe[];
   camera?: TlndrCameraSnapshot;
+  materials?: TlndrMaterialEntry[];
   objects: TlndrObjectManifest[];
   geometries: TlndrGeometryDesc[];
   assets: TlndrAssetDesc[];
+}
+
+const EASING_TABLE: EasingPreset[] = [
+  'linear',
+  'step',
+  'easeInQuad',
+  'easeOutQuad',
+  'easeInOutQuad',
+  'easeInCubic',
+  'easeOutCubic',
+  'easeInOutCubic',
+  'easeInBack',
+  'easeOutBack',
+  'easeInOutBack',
+  'easeInElastic',
+  'easeOutElastic',
+  'easeInOutElastic',
+  'easeInBounce',
+  'easeOutBounce',
+  'easeInOutBounce',
+  'custom',
+];
+
+function zigzagEncode(n: number): number {
+  return (n << 1) ^ (n >> 31);
+}
+
+function zigzagDecode(n: number): number {
+  return (n >>> 1) ^ -(n & 1);
+}
+
+function encodeDelta16SoA(qPos: Uint16Array, vertCount: number): Uint8Array {
+  const out = new Uint8Array(vertCount * 3 * 2);
+  let hiPos = 0;
+  let loPos = vertCount * 3;
+  for (let axis = 0; axis < 3; axis++) {
+    let prev = 0;
+    for (let i = 0; i < vertCount; i++) {
+      const val = qPos[i * 3 + axis];
+      const delta = val - prev;
+      prev = val;
+      const zz = zigzagEncode(delta) & 0xffff;
+      out[hiPos++] = (zz >>> 8) & 0xff;
+      out[loPos++] = zz & 0xff;
+    }
+  }
+  return out;
+}
+
+function decodeDelta16SoA(bytes: Uint8Array, vertCount: number): Uint16Array {
+  const out = new Uint16Array(vertCount * 3);
+  let hiPos = 0;
+  let loPos = vertCount * 3;
+  for (let axis = 0; axis < 3; axis++) {
+    let prev = 0;
+    for (let i = 0; i < vertCount; i++) {
+      const zz = ((bytes[hiPos++] << 8) | bytes[loPos++]) & 0xffff;
+      // Signed 16-bit delta via zigzag
+      const delta = (zz & 1) ? -((zz + 1) >>> 1) : (zz >>> 1);
+      const val = (prev + delta) & 0xffff;
+      prev = val;
+      out[i * 3 + axis] = val;
+    }
+  }
+  return out;
+}
+
+function encodeIndexDeltaVarint(indices: number[]): Uint8Array {
+  const chunks: number[] = [];
+  let prev = 0;
+  for (let i = 0; i < indices.length; i++) {
+    const idx = indices[i] | 0;
+    let zz = zigzagEncode(idx - prev) >>> 0;
+    prev = idx;
+    while (zz >= 0x80) {
+      chunks.push((zz & 0x7f) | 0x80);
+      zz >>>= 7;
+    }
+    chunks.push(zz & 0x7f);
+  }
+  return new Uint8Array(chunks);
+}
+
+function decodeIndexDeltaVarint(bytes: Uint8Array, count: number): number[] {
+  const out = new Array<number>(count);
+  let cursor = 0;
+  let prev = 0;
+  for (let i = 0; i < count; i++) {
+    let zz = 0;
+    let shift = 0;
+    while (cursor < bytes.length) {
+      const b = bytes[cursor++];
+      zz |= (b & 0x7f) << shift;
+      if ((b & 0x80) === 0) break;
+      shift += 7;
+    }
+    const delta = zigzagDecode(zz >>> 0);
+    prev += delta;
+    out[i] = prev >>> 0;
+  }
+  return out;
+}
+
+function encodeColorPalette(uCol: Uint8Array, vertCount: number): { bytes: Uint8Array; paletteCount: number } | null {
+  const paletteMap = new Map<number, number>();
+  const palette: number[] = [];
+  const indices = new Uint8Array(vertCount);
+  for (let i = 0; i < vertCount; i++) {
+    const r = uCol[i * 3];
+    const g = uCol[i * 3 + 1];
+    const b = uCol[i * 3 + 2];
+    const key = (r << 16) | (g << 8) | b;
+    let idx = paletteMap.get(key);
+    if (idx === undefined) {
+      if (palette.length >= 256 * 3) return null;
+      idx = palette.length / 3;
+      palette.push(r, g, b);
+      paletteMap.set(key, idx);
+    }
+    indices[i] = idx;
+  }
+  const paletteCount = palette.length / 3;
+  const totalBytes = palette.length + indices.byteLength;
+  if (totalBytes >= uCol.byteLength) return null;
+  const out = new Uint8Array(totalBytes);
+  out.set(palette, 0);
+  out.set(indices, palette.length);
+  return { bytes: out, paletteCount };
+}
+
+function decodeColorPalette(bytes: Uint8Array, vertCount: number, paletteCount: number): Uint8Array {
+  const palLen = paletteCount * 3;
+  const out = new Uint8Array(vertCount * 3);
+  for (let i = 0; i < vertCount; i++) {
+    const pIdx = bytes[palLen + i] * 3;
+    out[i * 3] = bytes[pIdx] ?? 255;
+    out[i * 3 + 1] = bytes[pIdx + 1] ?? 255;
+    out[i * 3 + 2] = bytes[pIdx + 2] ?? 255;
+  }
+  return out;
+}
+
+function vec3Exact(a: Vec3, b: Vec3): boolean {
+  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+}
+
+function pruneRedundantKeyframes(kfs: Keyframe[]): Keyframe[] {
+  if (kfs.length <= 2) return kfs;
+  const out: Keyframe[] = [kfs[0]];
+  for (let i = 1; i < kfs.length - 1; i++) {
+    const prev = out[out.length - 1];
+    const cur = kfs[i];
+    const next = kfs[i + 1];
+    const sameEasing =
+      (prev.easing ?? 'easeInOutQuad') === (cur.easing ?? 'easeInOutQuad') &&
+      (cur.easing ?? 'easeInOutQuad') === (next.easing ?? 'easeInOutQuad') &&
+      !cur.bezier &&
+      !prev.bezier &&
+      !next.bezier;
+    if (
+      sameEasing &&
+      vec3Exact(prev.position, cur.position) &&
+      vec3Exact(cur.position, next.position) &&
+      vec3Exact(prev.rotation, cur.rotation) &&
+      vec3Exact(cur.rotation, next.rotation) &&
+      vec3Exact(prev.scale, cur.scale) &&
+      vec3Exact(cur.scale, next.scale)
+    ) {
+      continue;
+    }
+    out.push(cur);
+  }
+  out.push(kfs[kfs.length - 1]);
+  return out;
+}
+
+/**
+ * Compact binary keyframe table (12 Float32/Uint32-ish slots per keyframe? No:
+ * 10 Float32s + 1 Uint8 easing = 41 bytes, or only if no custom bezier).
+ * Falls back to JSON when any keyframe has a custom bezier curve.
+ */
+function encodeKeyframesBinary(kfs: Keyframe[]): Uint8Array | null {
+  if (kfs.length === 0) return null;
+  for (const k of kfs) {
+    if (k.bezier) return null;
+  }
+  // Structure-of-Arrays (SoA) for much stronger DEFLATE compression:
+  // frames (Float32[n]), px,py,pz, rx,ry,rz, sx,sy,sz (Float32[n] each), easing (Uint8[n])
+  const n = kfs.length;
+  const out = new Uint8Array(n * 41);
+  const view = new DataView(out.buffer);
+  const stride = n * 4;
+  for (let i = 0; i < n; i++) {
+    const k = kfs[i];
+    view.setFloat32(0 * stride + i * 4, k.frame, true);
+    view.setFloat32(1 * stride + i * 4, k.position[0], true);
+    view.setFloat32(2 * stride + i * 4, k.position[1], true);
+    view.setFloat32(3 * stride + i * 4, k.position[2], true);
+    view.setFloat32(4 * stride + i * 4, k.rotation[0], true);
+    view.setFloat32(5 * stride + i * 4, k.rotation[1], true);
+    view.setFloat32(6 * stride + i * 4, k.rotation[2], true);
+    view.setFloat32(7 * stride + i * 4, k.scale[0], true);
+    view.setFloat32(8 * stride + i * 4, k.scale[1], true);
+    view.setFloat32(9 * stride + i * 4, k.scale[2], true);
+    const eIdx = EASING_TABLE.indexOf(k.easing ?? 'easeInOutQuad');
+    out[10 * stride + i] = eIdx >= 0 ? eIdx : 4;
+  }
+  return out;
+}
+
+function decodeKeyframesBinary(bytes: Uint8Array, count: number): Keyframe[] {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const stride = count * 4;
+  const out = new Array<Keyframe>(count);
+  for (let i = 0; i < count; i++) {
+    const easingByte = bytes[10 * stride + i] ?? 1;
+    out[i] = {
+      frame: view.getFloat32(0 * stride + i * 4, true),
+      position: [
+        view.getFloat32(1 * stride + i * 4, true),
+        view.getFloat32(2 * stride + i * 4, true),
+        view.getFloat32(3 * stride + i * 4, true),
+      ],
+      rotation: [
+        view.getFloat32(4 * stride + i * 4, true),
+        view.getFloat32(5 * stride + i * 4, true),
+        view.getFloat32(6 * stride + i * 4, true),
+      ],
+      scale: [
+        view.getFloat32(7 * stride + i * 4, true),
+        view.getFloat32(8 * stride + i * 4, true),
+        view.getFloat32(9 * stride + i * 4, true),
+      ],
+      easing: EASING_TABLE[easingByte] ?? 'easeInOutQuad',
+    };
+  }
+  return out;
 }
 
 function align4(n: number): number {
@@ -468,7 +725,12 @@ export async function encodeTlndr(
         qPos[i * 3 + 1] = Math.max(0, Math.min(65535, Math.round(((y - minY) / sy) * 65535)));
         qPos[i * 3 + 2] = Math.max(0, Math.min(65535, Math.round(((z - minZ) / sz) * 65535)));
       }
-      posOffset = pushChunk(new Uint8Array(qPos.buffer));
+      if (level === 'super') {
+        const deltaBytes = encodeDelta16SoA(qPos, vertCount);
+        posOffset = pushChunk(deltaBytes);
+      } else {
+        posOffset = pushChunk(new Uint8Array(qPos.buffer));
+      }
       posQuant = { min: [minX, minY, minZ], scale: [sx, sy, sz] };
       quantizedGeometries += 1;
     } else {
@@ -481,13 +743,24 @@ export async function encodeTlndr(
     }
 
     let normOffset = -1;
+    let normEnc: 'f32' | undefined;
     if (geo.normals && geo.normals.length === vertCount * 3) {
-      const iNorm = new Int8Array(vertCount * 3);
-      for (let i = 0; i < vertCount * 3; i++) {
-        const v = geo.normals[i];
-        iNorm[i] = Math.max(-127, Math.min(127, Math.round((Number.isFinite(v) ? v : 0) * 127)));
+      if (level === 'lossless') {
+        const fNorm = new Float32Array(vertCount * 3);
+        for (let i = 0; i < vertCount * 3; i++) {
+          const v = geo.normals[i];
+          fNorm[i] = Number.isFinite(v) ? v : 0;
+        }
+        normOffset = pushChunk(new Uint8Array(fNorm.buffer));
+        normEnc = 'f32';
+      } else {
+        const iNorm = new Int8Array(vertCount * 3);
+        for (let i = 0; i < vertCount * 3; i++) {
+          const v = geo.normals[i];
+          iNorm[i] = Math.max(-127, Math.min(127, Math.round((Number.isFinite(v) ? v : 0) * 127)));
+        }
+        normOffset = pushChunk(new Uint8Array(iNorm.buffer));
       }
-      normOffset = pushChunk(new Uint8Array(iNorm.buffer));
     }
 
     let uvOffset = -1;
@@ -501,21 +774,40 @@ export async function encodeTlndr(
     }
 
     let colOffset = -1;
+    let colEnc: 'palette' | undefined;
+    let colPaletteCount: number | undefined;
     if (geo.colors && geo.colors.length === vertCount * 3) {
       const uCol = new Uint8Array(vertCount * 3);
       for (let i = 0; i < vertCount * 3; i++) {
         const v = geo.colors[i];
         uCol[i] = Math.max(0, Math.min(255, Math.round((Number.isFinite(v) ? v : 1) * 255)));
       }
-      colOffset = pushChunk(uCol);
+      if (level === 'super') {
+        const pal = encodeColorPalette(uCol, vertCount);
+        if (pal) {
+          colOffset = pushChunk(pal.bytes);
+          colEnc = 'palette';
+          colPaletteCount = pal.paletteCount;
+        } else {
+          colOffset = pushChunk(uCol);
+        }
+      } else {
+        colOffset = pushChunk(uCol);
+      }
     }
 
     let idxOffset = -1;
     let idxType: 0 | 1 | 2 = 0;
     let idxCount = 0;
+    let idxEnc: 'delta-varint' | undefined;
     if (geo.indices && geo.indices.length >= 3) {
       idxCount = geo.indices.length;
-      if (vertCount > 65535) {
+      if (level === 'super') {
+        const varBytes = encodeIndexDeltaVarint(geo.indices);
+        idxType = vertCount > 65535 ? 2 : 1;
+        idxOffset = pushChunk(varBytes);
+        idxEnc = 'delta-varint';
+      } else if (vertCount > 65535) {
         idxType = 2;
         const arr = new Uint32Array(idxCount);
         for (let i = 0; i < idxCount; i++) arr[i] = geo.indices[i] >>> 0;
@@ -533,12 +825,16 @@ export async function encodeTlndr(
       vertCount,
       posOffset,
       ...(posQuant ? { posQuant } : {}),
+      ...(posQuant && level === 'super' ? { posEnc: 'delta16-soa' as const } : {}),
       normOffset,
+      ...(normEnc ? { normEnc } : {}),
       uvOffset,
       colOffset,
+      ...(colEnc ? { colEnc, colPaletteCount } : {}),
       idxOffset,
       idxType,
       idxCount,
+      ...(idxEnc ? { idxEnc } : {}),
     });
     if (bucket) bucket.push({ idx, geo });
     else geoHashBuckets.set(h, [{ idx, geo }]);
@@ -555,6 +851,18 @@ export async function encodeTlndr(
 
   // Objects
   let parametricRestored = 0;
+  const matKeyToIdx = new Map<string, number>();
+  const materialsTable: TlndrMaterialEntry[] = [];
+  const registerMaterial = (mat: TlndrMaterialEntry): number => {
+    const key = JSON.stringify(mat);
+    const existing = matKeyToIdx.get(key);
+    if (existing !== undefined) return existing;
+    const idx = materialsTable.length;
+    materialsTable.push(mat);
+    matKeyToIdx.set(key, idx);
+    return idx;
+  };
+
   const objectManifests: TlndrObjectManifest[] = doc.objects.map((rawObj) => {
     let obj = rawObj;
     if (level !== 'lossless' && obj.customGeometry) {
@@ -569,19 +877,46 @@ export async function encodeTlndr(
         }
       }
     }
-    const { customGeometry, material, ...objRest } = obj;
+    const { customGeometry, material, keyframes, ...objRest } = obj;
     const { mapDataUrl, normalMapDataUrl, ...matRest } = material;
     const geoIndex = registerGeometry(customGeometry);
     const mapAssetIndex = registerAsset(mapDataUrl);
     const normalMapAssetIndex = registerAsset(normalMapDataUrl);
+    const matEntry: TlndrMaterialEntry = {
+      ...matRest,
+      ...(mapAssetIndex !== undefined ? { mapAssetIndex } : {}),
+      ...(normalMapAssetIndex !== undefined ? { normalMapAssetIndex } : {}),
+    };
+
+    if (level === 'super') {
+      const matIndex = registerMaterial(matEntry);
+      const prunedKfs = pruneRedundantKeyframes(keyframes ?? []);
+      const kfBin = encodeKeyframesBinary(prunedKfs);
+      if (kfBin) {
+        const kfOffset = pushChunk(kfBin);
+        return {
+          ...objRest,
+          keyframes: [],
+          kfOffset,
+          kfCount: prunedKfs.length,
+          kfByteLength: kfBin.byteLength,
+          ...(geoIndex !== undefined ? { geoIndex } : {}),
+          matIndex,
+        };
+      }
+      return {
+        ...objRest,
+        keyframes: prunedKfs,
+        ...(geoIndex !== undefined ? { geoIndex } : {}),
+        matIndex,
+      };
+    }
+
     return {
       ...objRest,
+      keyframes,
       ...(geoIndex !== undefined ? { geoIndex } : {}),
-      material: {
-        ...matRest,
-        ...(mapAssetIndex !== undefined ? { mapAssetIndex } : {}),
-        ...(normalMapAssetIndex !== undefined ? { normalMapAssetIndex } : {}),
-      },
+      material: matEntry,
     };
   });
 
@@ -600,6 +935,7 @@ export async function encodeTlndr(
       ? { cameraKeyframes: doc.cameraKeyframes }
       : {}),
     ...(camera ? { camera } : {}),
+    ...(level === 'super' && materialsTable.length > 0 ? { materials: materialsTable } : {}),
     objects: objectManifests,
     geometries,
     assets,
@@ -714,9 +1050,12 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
     let positions: number[];
     if (gd.posQuant) {
       const posSlice = readSlice(gd.posOffset, gd.vertCount * 3 * 2);
-      const qPos = new Uint16Array(
-        posSlice.buffer.slice(posSlice.byteOffset, posSlice.byteOffset + posSlice.byteLength)
-      );
+      const qPos =
+        gd.posEnc === 'delta16-soa'
+          ? decodeDelta16SoA(posSlice, gd.vertCount)
+          : new Uint16Array(
+              posSlice.buffer.slice(posSlice.byteOffset, posSlice.byteOffset + posSlice.byteLength)
+            );
       const { min, scale } = gd.posQuant;
       positions = new Array<number>(gd.vertCount * 3);
       for (let i = 0; i < gd.vertCount; i++) {
@@ -734,10 +1073,18 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
 
     let normals: number[] | undefined;
     if (gd.normOffset >= 0) {
-      const nSlice = readSlice(gd.normOffset, gd.vertCount * 3);
-      const iNorm = new Int8Array(nSlice.buffer, nSlice.byteOffset, nSlice.byteLength);
-      normals = new Array<number>(iNorm.length);
-      for (let i = 0; i < iNorm.length; i++) normals[i] = iNorm[i] / 127;
+      if (gd.normEnc === 'f32') {
+        const nSlice = readSlice(gd.normOffset, gd.vertCount * 3 * 4);
+        const fNorm = new Float32Array(
+          nSlice.buffer.slice(nSlice.byteOffset, nSlice.byteOffset + nSlice.byteLength)
+        );
+        normals = Array.from(fNorm);
+      } else {
+        const nSlice = readSlice(gd.normOffset, gd.vertCount * 3);
+        const iNorm = new Int8Array(nSlice.buffer, nSlice.byteOffset, nSlice.byteLength);
+        normals = new Array<number>(iNorm.length);
+        for (let i = 0; i < iNorm.length; i++) normals[i] = iNorm[i] / 127;
+      }
     }
 
     let uvs: number[] | undefined;
@@ -751,14 +1098,25 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
 
     let colors: number[] | undefined;
     if (gd.colOffset >= 0) {
-      const cSlice = readSlice(gd.colOffset, gd.vertCount * 3);
-      colors = new Array<number>(cSlice.length);
-      for (let i = 0; i < cSlice.length; i++) colors[i] = cSlice[i] / 255;
+      if (gd.colEnc === 'palette' && typeof gd.colPaletteCount === 'number') {
+        const palByteLen = gd.colPaletteCount * 3 + gd.vertCount;
+        const cSlice = readSlice(gd.colOffset, palByteLen);
+        const expanded = decodeColorPalette(cSlice, gd.vertCount, gd.colPaletteCount);
+        colors = new Array<number>(expanded.length);
+        for (let i = 0; i < expanded.length; i++) colors[i] = expanded[i] / 255;
+      } else {
+        const cSlice = readSlice(gd.colOffset, gd.vertCount * 3);
+        colors = new Array<number>(cSlice.length);
+        for (let i = 0; i < cSlice.length; i++) colors[i] = cSlice[i] / 255;
+      }
     }
 
     let indices: number[] | undefined;
     if (gd.idxOffset >= 0 && gd.idxCount > 0) {
-      if (gd.idxType === 2) {
+      if (gd.idxEnc === 'delta-varint') {
+        const iSlice = payload.subarray(binStart + gd.idxOffset);
+        indices = decodeIndexDeltaVarint(iSlice, gd.idxCount);
+      } else if (gd.idxType === 2) {
         const iSlice = readSlice(gd.idxOffset, gd.idxCount * 4);
         const u32 = new Uint32Array(
           iSlice.buffer.slice(iSlice.byteOffset, iSlice.byteOffset + iSlice.byteLength)
@@ -791,18 +1149,33 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
   };
 
   const objects: SceneObjectData[] = manifest.objects.map((mo) => {
-    const { geoIndex, material, ...objRest } = mo;
-    const { mapAssetIndex, normalMapAssetIndex, ...matRest } = material;
+    const { geoIndex, matIndex, material, kfOffset, kfCount, kfByteLength, ...objRest } = mo;
+    const matEntry: TlndrMaterialEntry | undefined =
+      typeof matIndex === 'number' &&
+      Array.isArray(manifest.materials) &&
+      matIndex >= 0 &&
+      matIndex < manifest.materials.length
+        ? manifest.materials[matIndex]
+        : material;
+    const { mapAssetIndex, normalMapAssetIndex, ...matRest } = matEntry ?? {};
     const geoRef =
       typeof geoIndex === 'number' && geoIndex >= 0 && geoIndex < geoPool.length
         ? geoPool[geoIndex]
         : undefined;
     const mapUrl = getAssetDataUrl(mapAssetIndex);
     const normUrl = getAssetDataUrl(normalMapAssetIndex);
+    const restoredKeyframes =
+      typeof kfOffset === 'number' &&
+      typeof kfCount === 'number' &&
+      typeof kfByteLength === 'number' &&
+      kfCount > 0
+        ? decodeKeyframesBinary(readSlice(kfOffset, kfByteLength), kfCount)
+        : objRest.keyframes;
     return {
       ...objRest,
+      keyframes: restoredKeyframes,
       material: {
-        ...matRest,
+        ...(matRest as MaterialConfig),
         ...(mapUrl ? { mapDataUrl: mapUrl } : {}),
         ...(normUrl ? { normalMapDataUrl: normUrl } : {}),
       },

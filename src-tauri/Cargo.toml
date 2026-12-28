@@ -1,6 +1,6 @@
 [package]
 name = "threelender"
-version = "1.0.0"
+version = "1.0.1"
 description = "Threelender — Offline-ready 3D modeling, sculpting, PBR material, animation, and Three.js studio"
 authors = ["Threelender Contributors"]
 edition = "2021"

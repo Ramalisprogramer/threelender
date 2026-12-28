@@ -11,6 +11,7 @@ import {
 } from '../engine/tlndrFormat';
 import { serializeScene } from '../engine/sceneModel';
 import { useI18n } from '../i18n';
+import { getFeatureStrings } from '../i18n/featureStrings';
 
 interface TlndrExportModalProps {
   open: boolean;
@@ -61,6 +62,13 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
 }) => {
   const { lang } = useI18n();
   const isAz = lang === 'az';
+  const fs = getFeatureStrings(lang);
+  const LEVEL_TEXT: Record<TlndrOptimizationLevel, { label: string; desc: string }> = {
+    lossless: { label: fs.tlndrLosslessLabel, desc: fs.tlndrLosslessDesc },
+    balanced: { label: fs.tlndrBalancedLabel, desc: fs.tlndrBalancedDesc },
+    maximum: { label: fs.tlndrMaximumLabel, desc: fs.tlndrMaximumDesc },
+    super: { label: fs.tlndrSuperLabel, desc: fs.tlndrSuperDesc },
+  };
   const [level, setLevel] = useState<TlndrOptimizationLevel>('super');
   const [includeCamera, setIncludeCamera] = useState(true);
   const [fileName, setFileName] = useState(defaultFileName);
@@ -130,7 +138,7 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
           <div className="flex items-center gap-2">
             <Sparkles className="h-4 w-4 text-[#e87a2e]" />
             <h2 className="text-sm font-semibold">
-              {isAz ? 'Threelender Layihə Eksportu (.tlndr)' : 'Export Threelender Native (.tlndr)'}
+              {fs.tlndrModalTitle}
             </h2>
           </div>
           <button
@@ -147,7 +155,7 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
           {/* File name */}
           <div className="space-y-1">
             <label className="text-[11px] font-medium text-[#9aa0ab]">
-              {isAz ? 'Fayl adı' : 'File name'}
+              {fs.tlndrFileName}
             </label>
             <div className="flex items-center rounded border border-[#30343d] bg-[#14161a] px-2.5 py-1.5 focus-within:border-[#e87a2e]">
               <input
@@ -163,12 +171,12 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
           {/* 4-step Optimization Level selector */}
           <div className="space-y-1.5">
             <span className="text-[11px] font-medium text-[#9aa0ab]">
-              {isAz ? 'Optimizasiya Səviyyəsi' : 'Optimization Level'}
+              {fs.tlndrOptLevel}
             </span>
             <div className="grid grid-cols-4 gap-1 rounded-md border border-[#2c3039] bg-[#121418] p-1">
               {TLNDR_OPTIMIZATION_LEVELS.map((lvl) => {
                 const active = level === lvl;
-                const meta = LEVEL_META[lvl];
+                const meta = LEVEL_TEXT[lvl];
                 return (
                   <button
                     key={lvl}
@@ -181,13 +189,13 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
                         : 'text-[#b5bcc8] hover:bg-[#232730] hover:text-[#eceef2]'
                     }`}
                   >
-                    {isAz ? meta.labelAz : meta.labelEn}
+                    {meta.label}
                   </button>
                 );
               })}
             </div>
             <p className="text-[11px] text-[#9aa0ab]">
-              {isAz ? LEVEL_META[level].descAz : LEVEL_META[level].descEn}
+              {LEVEL_TEXT[level].desc}
             </p>
           </div>
 

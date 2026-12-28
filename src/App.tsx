@@ -115,6 +115,13 @@ import {
 } from './engine/tlndrFormat';
 import { TlndrExportModal } from './components/TlndrExportModal';
 import {
+  clearRecents,
+  loadRecents,
+  recordRecent,
+  type RecentProjectEntry,
+} from './engine/recents';
+import { getFeatureStrings } from './i18n/featureStrings';
+import {
   inspectC4DFile,
   parseMTLText,
   type C4DInspectionReport,
@@ -425,6 +432,7 @@ export default function App() {
   const [zipExportOpen, setZipExportOpen] = useState<boolean>(false);
   const [zipExporting, setZipExporting] = useState<boolean>(false);
   const [tlndrExportOpen, setTlndrExportOpen] = useState<boolean>(false);
+  const [recents, setRecents] = useState<RecentProjectEntry[]>(() => loadRecents());
   const [codeBuilderOpen, setCodeBuilderOpen] = useState<boolean>(false);
   const [isDragOver, setIsDragOver] = useState<boolean>(false);
   const dragDepthRef = useRef<number>(0);
@@ -1731,6 +1739,15 @@ export default function App() {
             }, 40);
           }
           const kb = (decoded.stats.compressedBytes / 1024).toFixed(1);
+          setRecents(
+            recordRecent({
+              name: decoded.doc.name,
+              fileName: file.name,
+              kind: 'tlndr',
+              objectCount: decoded.doc.objects.length,
+              sizeBytes: decoded.stats.compressedBytes,
+            })
+          );
           showToast(
             lang === 'az'
               ? `${decoded.doc.name}.tlndr yükləndi (${decoded.doc.objects.length} obyekt · ${kb} KB)`
@@ -3077,6 +3094,12 @@ export default function App() {
           onSaveLocal={handleSaveLocal}
           onImportClick={() => fileInputRef.current?.click()}
           onImportZipClick={() => zipInputRef.current?.click()}
+          recents={recents}
+          onOpenRecent={(entry) => {
+            showToast(`${entry.fileName || entry.name}: ${getFeatureStrings(lang).recentsReopenHint}`);
+            fileInputRef.current?.click();
+          }}
+          onClearRecents={() => setRecents(clearRecents())}
           onExportGLB={() => void handleExportGLB()}
           onExportOBJ={handleExportOBJ}
           onExportOBJMTL={handleExportOBJMTL}
