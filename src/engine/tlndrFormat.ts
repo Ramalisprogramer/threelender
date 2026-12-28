@@ -127,6 +127,8 @@ interface TlndrObjectManifest extends Omit<SceneObjectData, 'customGeometry' | '
   kfOffset?: number;
   kfCount?: number;
   kfByteLength?: number;
+  /** Decomposed axis-aligned boxes [cx, cy, cz, sx, sy, sz][] (super mode logical compression) */
+  boxParts?: [number, number, number, number, number, number][];
 }
 
 interface TlndrWorldManifest extends Omit<WorldSettings, 'skyImageDataUrl'> {
@@ -559,6 +561,213 @@ function canDropRedundantPrimitiveGeometry(obj: SceneObjectData): boolean {
   }
 }
 
+function extractAxisAlignedBoxesFromGeo(
+  geo: CustomGeometryData
+): { boxes: [number, number, number, number, number, number][]; remaining: CustomGeometryData | null } | null {
+  if (!geo.positions || geo.positions.length < 36) return null;
+  if (geo.colors && geo.colors.length > 0) return null;
+
+  const vCount = Math.floor(geo.positions.length / 3);
+  const idx = geo.indices && geo.indices.length >= 3
+    ? geo.indices
+    : Array.from({ length: vCount }, (_, i) => i);
+  const triCount = Math.floor(idx.length / 3);
+  if (triCount < 12) return null;
+
+  // Union-Find connected components by quantized vertex position
+  const parent = new Int32Array(vCount).fill(-1);
+  const find = (x: number): number => {
+    while (parent[x] >= 0) x = parent[x];
+    return x;
+  };
+  const union = (a: number, b: number) => {
+    a = find(a);
+    b = find(b);
+    if (a !== b) {
+      if (parent[a] < parent[b]) {
+        parent[a] += parent[b];
+        parent[b] = a;
+      } else {
+        parent[b] += parent[a];
+        parent[a] = b;
+      }
+    }
+  };
+  const keyToFirst = new Map<string, number>();
+  for (let i = 0; i < vCount; i++) {
+    const k = `${Math.round(geo.positions[i * 3] * 1000)},${Math.round(geo.positions[i * 3 + 1] * 1000)},${Math.round(geo.positions[i * 3 + 2] * 1000)}`;
+    const first = keyToFirst.get(k);
+    if (first !== undefined) union(first, i);
+    else keyToFirst.set(k, i);
+  }
+  for (let t = 0; t < triCount; t++) {
+    const a = idx[t * 3];
+    const b = idx[t * 3 + 1];
+    const c = idx[t * 3 + 2];
+    union(a, b);
+    union(b, c);
+  }
+
+  const comps = new Map<number, number[]>();
+  for (let t = 0; t < triCount; t++) {
+    const r = find(idx[t * 3]);
+    let arr = comps.get(r);
+    if (!arr) {
+      arr = [];
+      comps.set(r, arr);
+    }
+    arr.push(t);
+  }
+
+  const boxes: [number, number, number, number, number, number][] = [];
+  const boxTris = new Uint8Array(triCount);
+
+  for (const tris of comps.values()) {
+    if (tris.length !== 12) continue;
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    const corners = new Set<string>();
+    let valid = true;
+
+    for (const t of tris) {
+      for (let k = 0; k < 3; k++) {
+        const vi = idx[t * 3 + k];
+        const x = geo.positions[vi * 3];
+        const y = geo.positions[vi * 3 + 1];
+        const z = geo.positions[vi * 3 + 2];
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+          valid = false;
+          break;
+        }
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (z < minZ) minZ = z;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+        if (z > maxZ) maxZ = z;
+        corners.add(`${Math.round(x * 1000)},${Math.round(y * 1000)},${Math.round(z * 1000)}`);
+      }
+      if (!valid) break;
+    }
+    if (!valid || corners.size !== 8) continue;
+
+    const sx = maxX - minX;
+    const sy = maxY - minY;
+    const sz = maxZ - minZ;
+    if (sx < 1e-4 || sy < 1e-4 || sz < 1e-4) continue;
+    const diag = Math.hypot(sx, sy, sz);
+    const tol = Math.max(1e-4, diag * 0.002);
+
+    // Every vertex must sit precisely on one of the 8 corners of [min, max]
+    let allOnCorners = true;
+    for (const t of tris) {
+      for (let k = 0; k < 3; k++) {
+        const vi = idx[t * 3 + k];
+        const x = geo.positions[vi * 3];
+        const y = geo.positions[vi * 3 + 1];
+        const z = geo.positions[vi * 3 + 2];
+        const dx = Math.min(Math.abs(x - minX), Math.abs(x - maxX));
+        const dy = Math.min(Math.abs(y - minY), Math.abs(y - maxY));
+        const dz = Math.min(Math.abs(z - minZ), Math.abs(z - maxZ));
+        if (dx > tol || dy > tol || dz > tol) {
+          allOnCorners = false;
+          break;
+        }
+      }
+      if (!allOnCorners) break;
+    }
+    if (!allOnCorners) continue;
+
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+    const cz = (minZ + maxZ) * 0.5;
+    boxes.push([
+      Number(cx.toFixed(5)),
+      Number(cy.toFixed(5)),
+      Number(cz.toFixed(5)),
+      Number(sx.toFixed(5)),
+      Number(sy.toFixed(5)),
+      Number(sz.toFixed(5)),
+    ]);
+    for (const t of tris) boxTris[t] = 1;
+  }
+
+  if (boxes.length === 0) return null;
+
+  // Rebuild remaining non-box triangles if any
+  const remPos: number[] = [];
+  const remNorm: number[] = [];
+  const remUv: number[] = [];
+  const hasNorm = Boolean(geo.normals && geo.normals.length === vCount * 3);
+  const hasUv = Boolean(geo.uvs && geo.uvs.length === vCount * 2);
+  let remTriCount = 0;
+  for (let t = 0; t < triCount; t++) {
+    if (boxTris[t]) continue;
+    remTriCount += 1;
+    for (let k = 0; k < 3; k++) {
+      const vi = idx[t * 3 + k];
+      remPos.push(geo.positions[vi * 3], geo.positions[vi * 3 + 1], geo.positions[vi * 3 + 2]);
+      if (hasNorm) remNorm.push(geo.normals![vi * 3], geo.normals![vi * 3 + 1], geo.normals![vi * 3 + 2]);
+      if (hasUv) remUv.push(geo.uvs![vi * 2], geo.uvs![vi * 2 + 1]);
+    }
+  }
+  if (remTriCount === 0) {
+    return { boxes, remaining: null };
+  }
+  return {
+    boxes,
+    remaining: {
+      positions: remPos,
+      ...(hasNorm ? { normals: remNorm } : {}),
+      ...(hasUv ? { uvs: remUv } : {}),
+    },
+  };
+}
+
+function reconstructWithBoxParts(
+  boxes: [number, number, number, number, number, number][],
+  baseGeo?: CustomGeometryData
+): CustomGeometryData {
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  const appendGeometry = (src: THREE.BufferGeometry) => {
+    const pos = src.getAttribute('position');
+    const norm = src.getAttribute('normal');
+    const uv = src.getAttribute('uv');
+    const idx = src.getIndex();
+    const baseVert = positions.length / 3;
+    for (let i = 0; i < pos.count; i++) {
+      positions.push(pos.getX(i), pos.getY(i), pos.getZ(i));
+      normals.push(norm ? norm.getX(i) : 0, norm ? norm.getY(i) : 1, norm ? norm.getZ(i) : 0);
+      uvs.push(uv ? uv.getX(i) : 0, uv ? uv.getY(i) : 0);
+    }
+    if (idx) {
+      for (let i = 0; i < idx.count; i++) indices.push(baseVert + idx.getX(i));
+    } else {
+      for (let i = 0; i < pos.count; i++) indices.push(baseVert + i);
+    }
+  };
+
+  for (const [cx, cy, cz, sx, sy, sz] of boxes) {
+    const b = new THREE.BoxGeometry(sx, sy, sz);
+    b.translate(cx, cy, cz);
+    appendGeometry(b);
+    b.dispose();
+  }
+
+  if (baseGeo) {
+    const remThree = deserializeGeometryData(baseGeo);
+    if (!remThree.getAttribute('normal')) remThree.computeVertexNormals();
+    appendGeometry(remThree);
+    remThree.dispose();
+  }
+
+  return { positions, normals, uvs, indices };
+}
+
 function tryRecognizeAsBoxPrimitive(obj: SceneObjectData): SceneObjectData | null {
   if (!obj.customGeometry || obj.kind !== 'imported' || obj.modifiers.length > 0) {
     return null;
@@ -885,7 +1094,27 @@ export async function encodeTlndr(
     }
     const { customGeometry, material, keyframes, ...objRest } = obj;
     const { mapDataUrl, normalMapDataUrl, ...matRest } = material;
-    const geoIndex = registerGeometry(customGeometry);
+    let effectiveGeo = customGeometry;
+    let boxParts: [number, number, number, number, number, number][] | undefined;
+    const hasTexture = Boolean(mapDataUrl || normalMapDataUrl);
+    if (level === 'super' && effectiveGeo && !hasTexture && effectiveGeo.uvs) {
+      // Logically lossless: untextured meshes never sample UV coordinates
+      effectiveGeo = {
+        positions: effectiveGeo.positions,
+        ...(effectiveGeo.normals ? { normals: effectiveGeo.normals } : {}),
+        ...(effectiveGeo.colors ? { colors: effectiveGeo.colors } : {}),
+        ...(effectiveGeo.indices ? { indices: effectiveGeo.indices } : {}),
+      };
+    }
+    if (level === 'super' && obj.kind === 'imported' && effectiveGeo) {
+      const decomp = extractAxisAlignedBoxesFromGeo(effectiveGeo);
+      if (decomp && decomp.boxes.length > 0) {
+        boxParts = decomp.boxes;
+        effectiveGeo = decomp.remaining ?? undefined;
+        parametricRestored += decomp.boxes.length;
+      }
+    }
+    const geoIndex = registerGeometry(effectiveGeo);
     const mapAssetIndex = registerAsset(mapDataUrl);
     const normalMapAssetIndex = registerAsset(normalMapDataUrl);
     const matEntry: TlndrMaterialEntry = {
@@ -907,6 +1136,7 @@ export async function encodeTlndr(
           kfCount: prunedKfs.length,
           kfByteLength: kfBin.byteLength,
           ...(geoIndex !== undefined ? { geoIndex } : {}),
+          ...(boxParts && boxParts.length > 0 ? { boxParts } : {}),
           matIndex,
         };
       }
@@ -914,6 +1144,7 @@ export async function encodeTlndr(
         ...objRest,
         keyframes: prunedKfs,
         ...(geoIndex !== undefined ? { geoIndex } : {}),
+        ...(boxParts && boxParts.length > 0 ? { boxParts } : {}),
         matIndex,
       };
     }
@@ -1168,7 +1399,7 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
   };
 
   const objects: SceneObjectData[] = manifest.objects.map((mo) => {
-    const { geoIndex, matIndex, material, kfOffset, kfCount, kfByteLength, ...objRest } = mo;
+    const { geoIndex, matIndex, material, kfOffset, kfCount, kfByteLength, boxParts, ...objRest } = mo;
     const matEntry: TlndrMaterialEntry | undefined =
       typeof matIndex === 'number' &&
       Array.isArray(manifest.materials) &&
@@ -1190,6 +1421,18 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
       kfCount > 0
         ? decodeKeyframesBinary(readSlice(kfOffset, kfByteLength), kfCount)
         : objRest.keyframes;
+    const restoredGeo =
+      Array.isArray(boxParts) && boxParts.length > 0
+        ? reconstructWithBoxParts(boxParts, geoRef)
+        : geoRef
+        ? {
+            positions: [...geoRef.positions],
+            ...(geoRef.normals ? { normals: [...geoRef.normals] } : {}),
+            ...(geoRef.uvs ? { uvs: [...geoRef.uvs] } : {}),
+            ...(geoRef.colors ? { colors: [...geoRef.colors] } : {}),
+            ...(geoRef.indices ? { indices: [...geoRef.indices] } : {}),
+          }
+        : undefined;
     return {
       ...objRest,
       keyframes: restoredKeyframes,
@@ -1198,17 +1441,7 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
         ...(mapUrl ? { mapDataUrl: mapUrl } : {}),
         ...(normUrl ? { normalMapDataUrl: normUrl } : {}),
       },
-      ...(geoRef
-        ? {
-            customGeometry: {
-              positions: [...geoRef.positions],
-              ...(geoRef.normals ? { normals: [...geoRef.normals] } : {}),
-              ...(geoRef.uvs ? { uvs: [...geoRef.uvs] } : {}),
-              ...(geoRef.colors ? { colors: [...geoRef.colors] } : {}),
-              ...(geoRef.indices ? { indices: [...geoRef.indices] } : {}),
-            },
-          }
-        : {}),
+      ...(restoredGeo ? { customGeometry: restoredGeo } : {}),
     };
   });
 
