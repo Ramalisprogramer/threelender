@@ -285,6 +285,19 @@ export interface TimelineSettings {
   loop: boolean;
 }
 
+export interface SceneAudioTrack {
+  id: string;
+  name: string;
+  /** Embedded data URL (mp3, wav, ogg, m4a, webm) */
+  dataUrl: string;
+  mimeType: string;
+  durationSec: number;
+  startFrame: number;
+  volume: number; // 0..2
+  muted: boolean;
+  loop: boolean;
+}
+
 export interface SceneDocument {
   version: number;
   name: string;
@@ -296,6 +309,8 @@ export interface SceneDocument {
   endFrame: number;
   fps: number;
   cameraKeyframes?: CameraKeyframe[];
+  /** Optional timeline audio tracks (global 2D mix, synced to FPS/frame playback) */
+  audioTracks?: SceneAudioTrack[];
 }
 
 export interface MeshStats {

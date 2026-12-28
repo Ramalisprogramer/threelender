@@ -25,6 +25,14 @@ export interface FeatureStrings {
   // Shapes Panel
   shapesToggleOpen: string;
   shapesToggleClose: string;
+  // Audio
+  audioAddBtn: string;
+  audioMuteLabel: string;
+  audioUnmuteLabel: string;
+  audioRemoveLabel: string;
+  audioTooLargeToast: string;
+  audioUnsupportedToast: string;
+  audioAddedToast: string;
 }
 
 const EN_FEATURES: FeatureStrings = {
@@ -50,6 +58,13 @@ const EN_FEATURES: FeatureStrings = {
   tlndrCancelBtn: 'Cancel',
   shapesToggleOpen: 'Geometric Shapes Panel (Drag & Drop)',
   shapesToggleClose: 'Hide Shapes Panel',
+  audioAddBtn: '+ Audio',
+  audioMuteLabel: 'Mute audio',
+  audioUnmuteLabel: 'Unmute audio',
+  audioRemoveLabel: 'Remove audio track',
+  audioTooLargeToast: 'Audio file is too large (max 32 MB)',
+  audioUnsupportedToast: 'Unsupported audio format (use MP3, WAV, OGG, M4A, or WebM)',
+  audioAddedToast: 'Audio track added to timeline',
 };
 
 const AZ_FEATURES: FeatureStrings = {
@@ -75,6 +90,13 @@ const AZ_FEATURES: FeatureStrings = {
   tlndrCancelBtn: 'Ləğv et',
   shapesToggleOpen: 'Həndəsi Fiqurlar Paneli (Dart & At)',
   shapesToggleClose: 'Fiqurlar Panelini Bağla',
+  audioAddBtn: '+ Audio',
+  audioMuteLabel: 'Səsi söndür',
+  audioUnmuteLabel: 'Səsi aç',
+  audioRemoveLabel: 'Audio treki sil',
+  audioTooLargeToast: 'Audio fayl çox böyükdür (maksimum 32 MB)',
+  audioUnsupportedToast: 'Dəstəklənməyən audio formatı (MP3, WAV, OGG, M4A və ya WebM)',
+  audioAddedToast: 'Audio trek timeline-a əlavə olundu',
 };
 
 export function getFeatureStrings(lang: LanguageCode): FeatureStrings {

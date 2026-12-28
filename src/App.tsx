@@ -122,6 +122,13 @@ import {
 } from './engine/recents';
 import { getFeatureStrings } from './i18n/featureStrings';
 import {
+  isSupportedAudioFile,
+  MAX_AUDIO_FILE_BYTES,
+  readAudioDuration,
+  SceneAudioEngine,
+  SUPPORTED_AUDIO_ACCEPT,
+} from './engine/audioEngine';
+import {
   inspectC4DFile,
   parseMTLText,
   type C4DInspectionReport,
@@ -213,6 +220,8 @@ export default function App() {
   const { lang, t } = useI18n();
   const viewportRef = useRef<ViewportHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const audioInputRef = useRef<HTMLInputElement | null>(null);
+  const audioEngineRef = useRef<SceneAudioEngine | null>(null);
   const zipInputRef = useRef<HTMLInputElement | null>(null);
   const textureInputRef = useRef<HTMLInputElement | null>(null);
   const hdrInputRef = useRef<HTMLInputElement | null>(null);
@@ -2561,6 +2570,63 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (!audioEngineRef.current) {
+      audioEngineRef.current = new SceneAudioEngine();
+    }
+    audioEngineRef.current.sync(
+      sceneDoc.audioTracks ?? [],
+      currentFrame,
+      sceneDoc.fps,
+      isPlaying
+    );
+  }, [sceneDoc.audioTracks, sceneDoc.fps, currentFrame, isPlaying]);
+
+  useEffect(() => {
+    return () => {
+      audioEngineRef.current?.dispose();
+    };
+  }, []);
+
+  const handleImportAudioFile = useCallback(
+    async (file: File) => {
+      const fs = getFeatureStrings(lang);
+      if (!isSupportedAudioFile(file.name)) {
+        showToast(fs.audioUnsupportedToast);
+        return;
+      }
+      if (file.size > MAX_AUDIO_FILE_BYTES) {
+        showToast(fs.audioTooLargeToast);
+        return;
+      }
+      const dataUrl = await new Promise<string | null>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(file);
+      });
+      if (!dataUrl) return;
+      const durationSec = await readAudioDuration(dataUrl);
+      const track = {
+        id: `audio_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: file.name,
+        dataUrl,
+        mimeType: file.type || 'audio/mpeg',
+        durationSec,
+        startFrame: sceneDoc.startFrame,
+        volume: 0.8,
+        muted: false,
+        loop: false,
+      };
+      commitScene((prev) => ({
+        ...prev,
+        audioTracks: [...(prev.audioTracks ?? []), track],
+      }));
+      showToast(`${fs.audioAddedToast}: ${file.name}`);
+    },
+    [commitScene, lang, sceneDoc.startFrame, showToast]
+  );
+
   // Ensure drag-and-drop overlay never gets stuck if a drag is cancelled outside the window
   useEffect(() => {
     const resetDrag = () => {
@@ -3013,6 +3079,17 @@ export default function App() {
         onChange={(e) => {
           const files = e.target.files ? Array.from(e.target.files) : [];
           if (files.length > 0) void handleImportFileBatch(files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={audioInputRef}
+        type="file"
+        accept={SUPPORTED_AUDIO_ACCEPT}
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void handleImportAudioFile(f);
           e.target.value = '';
         }}
       />
@@ -3792,6 +3869,30 @@ export default function App() {
               timelineTrack === 'camera'
                 ? handleApplyCameraEasingToAll
                 : handleApplyEasingToAll
+            }
+            audioTracks={sceneDoc.audioTracks ?? []}
+            onAddAudioClick={() => audioInputRef.current?.click()}
+            onToggleAudioMute={(id) =>
+              commitScene((prev) => ({
+                ...prev,
+                audioTracks: (prev.audioTracks ?? []).map((tr) =>
+                  tr.id === id ? { ...tr, muted: !tr.muted } : tr
+                ),
+              }))
+            }
+            onAudioVolumeChange={(id, volume) =>
+              commitScene((prev) => ({
+                ...prev,
+                audioTracks: (prev.audioTracks ?? []).map((tr) =>
+                  tr.id === id ? { ...tr, volume, muted: volume <= 0 ? true : false } : tr
+                ),
+              }))
+            }
+            onRemoveAudioTrack={(id) =>
+              commitScene((prev) => ({
+                ...prev,
+                audioTracks: (prev.audioTracks ?? []).filter((tr) => tr.id !== id),
+              }))
             }
           />
         );

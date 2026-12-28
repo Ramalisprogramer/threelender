@@ -11,6 +11,9 @@ import {
   SkipBack,
   SkipForward,
   Trash2,
+  Volume2,
+  VolumeX,
+  Music,
 } from 'lucide-react';
 import { DEFAULT_EASING, EASING_PRESETS, getEasingBezierPreset } from '../engine/easing';
 import type {
@@ -18,10 +21,13 @@ import type {
   CameraKeyframe,
   KeyframeEasingType,
   KeyframeTrackPoint,
+  SceneAudioTrack,
 } from '../types/studio';
 import { useI18n } from '../i18n';
 import { getGraphStrings } from '../i18n/graphStrings';
 import { getRenderVideoStrings } from '../i18n/renderVideoStrings';
+import { getFeatureStrings } from '../i18n/featureStrings';
+import { formatAudioDuration } from '../engine/audioEngine';
 import { AnimationGraphPanel } from './AnimationGraphPanel';
 
 export type TimelineTrackMode = 'object' | 'camera';
@@ -56,6 +62,11 @@ interface TimelineBarProps {
     bezier?: BezierControlPoints
   ) => void;
   onApplyEasingToAll: (easing: KeyframeEasingType, bezier?: BezierControlPoints) => void;
+  audioTracks?: SceneAudioTrack[];
+  onAddAudioClick?: () => void;
+  onToggleAudioMute?: (id: string) => void;
+  onAudioVolumeChange?: (id: string, volume: number) => void;
+  onRemoveAudioTrack?: (id: string) => void;
 }
 
 export const TimelineBar: React.FC<TimelineBarProps> = ({
@@ -84,10 +95,16 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
   onMoveKeyframe,
   onUpdateSegmentEasing,
   onApplyEasingToAll,
+  audioTracks = [],
+  onAddAudioClick,
+  onToggleAudioMute,
+  onAudioVolumeChange,
+  onRemoveAudioTrack,
 }) => {
   const { lang, t } = useI18n();
   const gs = getGraphStrings(lang);
   const vs = getRenderVideoStrings(lang);
+  const fs = getFeatureStrings(lang);
   const trackRef = useRef<HTMLDivElement | null>(null);
   const isScrubbingRef = useRef<boolean>(false);
   const resumeAfterScrubRef = useRef<boolean>(false);
@@ -327,6 +344,18 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
             <Activity className="h-3 w-3" />
             <span className="hidden sm:inline">{gs.graphBtn}</span>
           </button>
+
+          {onAddAudioClick && (
+            <button
+              type="button"
+              onClick={onAddAudioClick}
+              title={fs.audioAddBtn}
+              className="flex items-center gap-1 rounded bg-[#23262c] px-2 py-1 text-[11px] font-medium text-[#c9cfd9] hover:bg-[#2f343e] hover:text-[#eceef2] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Music className="h-3 w-3 text-[#e87a2e]" />
+              <span className="hidden sm:inline">{fs.audioAddBtn}</span>
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-1.5 sm:gap-3 text-[11px] font-mono tabular-nums text-[#9aa0ab] shrink-0">
@@ -364,6 +393,48 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
 
       {/* Expandable Keyframe Track */}
       {!collapsed && (
+        <>
+          {audioTracks.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 border-t border-[#262a33] bg-[#16181d] px-3 py-1">
+              {audioTracks.map((tr) => (
+                <div
+                  key={tr.id}
+                  className="flex items-center gap-1.5 rounded border border-[#2d323d] bg-[#1d2027] px-2 py-0.5 text-[10.5px] text-[#d2d7e0]"
+                >
+                  <Music className="h-3 w-3 text-[#e87a2e] shrink-0" />
+                  <span className="max-w-[130px] truncate">{tr.name}</span>
+                  <span className="font-mono text-[9.5px] text-[#7e8592]">
+                    {formatAudioDuration(tr.durationSec)}
+                  </span>
+                  <button
+                    type="button"
+                    title={tr.muted ? fs.audioUnmuteLabel : fs.audioMuteLabel}
+                    onClick={() => onToggleAudioMute?.(tr.id)}
+                    className="rounded p-0.5 text-[#9aa0ab] hover:bg-[#2b303a] hover:text-[#eceef2] cursor-pointer"
+                  >
+                    {tr.muted ? <VolumeX className="h-3 w-3 text-[#f87171]" /> : <Volume2 className="h-3 w-3" />}
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={tr.muted ? 0 : Math.min(1, tr.volume)}
+                    onChange={(e) => onAudioVolumeChange?.(tr.id, parseFloat(e.target.value))}
+                    className="w-12 accent-[#e87a2e] cursor-pointer"
+                  />
+                  <button
+                    type="button"
+                    title={fs.audioRemoveLabel}
+                    onClick={() => onRemoveAudioTrack?.(tr.id)}
+                    className="rounded p-0.5 text-[#7e8592] hover:bg-[#2b303a] hover:text-[#f87171] cursor-pointer"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         <div className="px-3 pb-2.5 pt-1">
           <div
             ref={trackRef}
@@ -552,6 +623,7 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
             </div>
           </div>
         </div>
+        </>
       )}
     </footer>
   );
