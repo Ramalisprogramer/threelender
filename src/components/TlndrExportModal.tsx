@@ -74,6 +74,7 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
   const [recomputeNormals, setRecomputeNormals] = useState(false);
   const [halfFloatKeyframes, setHalfFloatKeyframes] = useState(false);
   const [quant12Positions, setQuant12Positions] = useState(false);
+  const [quant8Positions, setQuant8Positions] = useState(false);
   const [blackHoleMode, setBlackHoleMode] = useState(false);
   const [fileName, setFileName] = useState(defaultFileName);
   const [preview, setPreview] = useState<TlndrEncodeResult | null>(null);
@@ -96,6 +97,7 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
         recomputeNormals,
         halfFloatKeyframes,
         quant12Positions,
+        quant8Positions,
         blackHoleMode,
       })
         .then((res) => {
@@ -115,7 +117,7 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [open, sceneDoc, liveCamera, includeCamera, level, recomputeNormals, halfFloatKeyframes, quant12Positions, blackHoleMode]);
+  }, [open, sceneDoc, liveCamera, includeCamera, level, recomputeNormals, halfFloatKeyframes, quant12Positions, quant8Positions, blackHoleMode]);
 
   if (!open) return null;
 
@@ -318,6 +320,19 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
                   type="checkbox"
                   checked={blackHoleMode}
                   onChange={(e) => setBlackHoleMode(e.target.checked)}
+                  className="accent-[#f59e0b]"
+                />
+              </label>
+              <label className="flex items-center justify-between text-[11px] text-[#f59e0b]/90 cursor-pointer">
+                <span>
+                  {isAz
+                    ? 'Q8 ekstremal pozisiyalar (1 bayt/ox)'
+                    : 'Q8 extreme positions (1 byte/axis)'}
+                </span>
+                <input
+                  type="checkbox"
+                  checked={quant8Positions}
+                  onChange={(e) => setQuant8Positions(e.target.checked)}
                   className="accent-[#f59e0b]"
                 />
               </label>

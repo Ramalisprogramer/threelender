@@ -58,6 +58,8 @@ export interface TlndrEncodeOptions {
   quant12Positions?: boolean;
   /** Optional: Black Hole extreme compression (Q10 + f16 keyframes + thin keyframes + drop normals + short token keys) */
   blackHoleMode?: boolean;
+  /** Optional: extreme 8-bit position quantization (0..255, 1 byte/axis) */
+  quant8Positions?: boolean;
 }
 
 export interface TlndrCameraSnapshot {
@@ -96,8 +98,8 @@ export interface TlndrDecodeResult {
 interface TlndrGeometryDesc {
   vertCount: number;
   posOffset: number;
-  /** When present, positions are stored as Uint16 quantized inside [min, min + scale] instead of Float32 */
-  posQuant?: { min: Vec3; scale: Vec3; bits?: 10 | 12 | 16 };
+  /** When present, positions are stored as Uint16 or Uint8 quantized inside [min, min + scale] instead of Float32 */
+  posQuant?: { min: Vec3; scale: Vec3; bits?: 8 | 10 | 12 | 16 };
   /** 'delta16-soa' = per-axis delta + zigzag + high/low byte-plane split (super mode) */
   posEnc?: 'delta16-soa';
   normOffset: number; // -1 if absent
@@ -947,8 +949,14 @@ export async function encodeTlndr(
   const level: TlndrOptimizationLevel = options?.optimizationLevel ?? 'lossless';
   const blackHole = Boolean(options?.blackHoleMode && level === 'super');
   const useQuantPos = level === 'maximum' || level === 'super';
-  const quantMax = blackHole ? 1023 : options?.quant12Positions ? 4095 : 65535;
-  const quantBits: 10 | 12 | 16 = blackHole ? 10 : options?.quant12Positions ? 12 : 16;
+  const quantBits: 8 | 10 | 12 | 16 = options?.quant8Positions
+    ? 8
+    : blackHole
+    ? 10
+    : options?.quant12Positions
+    ? 12
+    : 16;
+  const quantMax = quantBits === 8 ? 255 : quantBits === 10 ? 1023 : quantBits === 12 ? 4095 : 65535;
   const dropNormals = Boolean((options?.recomputeNormals || blackHole) && level !== 'lossless');
   const useHalfFloatKf = Boolean((options?.halfFloatKeyframes || blackHole) && level === 'super');
 
@@ -1010,7 +1018,7 @@ export async function encodeTlndr(
 
     const vertCount = Math.floor(geo.positions.length / 3);
     let posOffset = 0;
-    let posQuant: { min: Vec3; scale: Vec3; bits?: 10 | 12 | 16 } | undefined;
+    let posQuant: { min: Vec3; scale: Vec3; bits?: 8 | 10 | 12 | 16 } | undefined;
 
     if (useQuantPos && vertCount >= 3) {
       let minX = Infinity, minY = Infinity, minZ = Infinity;
@@ -1029,20 +1037,36 @@ export async function encodeTlndr(
       const sx = Math.max(maxX - minX, 1e-6);
       const sy = Math.max(maxY - minY, 1e-6);
       const sz = Math.max(maxZ - minZ, 1e-6);
-      const qPos = new Uint16Array(vertCount * 3);
-      for (let i = 0; i < vertCount; i++) {
-        const x = Number.isFinite(geo.positions[i * 3]) ? geo.positions[i * 3] : 0;
-        const y = Number.isFinite(geo.positions[i * 3 + 1]) ? geo.positions[i * 3 + 1] : 0;
-        const z = Number.isFinite(geo.positions[i * 3 + 2]) ? geo.positions[i * 3 + 2] : 0;
-        qPos[i * 3] = Math.max(0, Math.min(quantMax, Math.round(((x - minX) / sx) * quantMax)));
-        qPos[i * 3 + 1] = Math.max(0, Math.min(quantMax, Math.round(((y - minY) / sy) * quantMax)));
-        qPos[i * 3 + 2] = Math.max(0, Math.min(quantMax, Math.round(((z - minZ) / sz) * quantMax)));
-      }
-      if (level === 'super') {
-        const deltaBytes = encodeDelta16SoA(qPos, vertCount);
-        posOffset = pushChunk(deltaBytes);
+      if (quantBits === 8) {
+        const q8 = new Uint8Array(vertCount * 3);
+        for (let axis = 0; axis < 3; axis++) {
+          const minA = axis === 0 ? minX : axis === 1 ? minY : minZ;
+          const sA = axis === 0 ? sx : axis === 1 ? sy : sz;
+          let prev = 0;
+          for (let i = 0; i < vertCount; i++) {
+            const v = Number.isFinite(geo.positions[i * 3 + axis]) ? geo.positions[i * 3 + axis] : 0;
+            const q = Math.max(0, Math.min(255, Math.round(((v - minA) / sA) * 255)));
+            q8[axis * vertCount + i] = (q - prev) & 0xff;
+            prev = q;
+          }
+        }
+        posOffset = pushChunk(q8);
       } else {
-        posOffset = pushChunk(new Uint8Array(qPos.buffer));
+        const qPos = new Uint16Array(vertCount * 3);
+        for (let i = 0; i < vertCount; i++) {
+          const x = Number.isFinite(geo.positions[i * 3]) ? geo.positions[i * 3] : 0;
+          const y = Number.isFinite(geo.positions[i * 3 + 1]) ? geo.positions[i * 3 + 1] : 0;
+          const z = Number.isFinite(geo.positions[i * 3 + 2]) ? geo.positions[i * 3 + 2] : 0;
+          qPos[i * 3] = Math.max(0, Math.min(quantMax, Math.round(((x - minX) / sx) * quantMax)));
+          qPos[i * 3 + 1] = Math.max(0, Math.min(quantMax, Math.round(((y - minY) / sy) * quantMax)));
+          qPos[i * 3 + 2] = Math.max(0, Math.min(quantMax, Math.round(((z - minZ) / sz) * quantMax)));
+        }
+        if (level === 'super') {
+          const deltaBytes = encodeDelta16SoA(qPos, vertCount);
+          posOffset = pushChunk(deltaBytes);
+        } else {
+          posOffset = pushChunk(new Uint8Array(qPos.buffer));
+        }
       }
       posQuant = {
         min: [minX, minY, minZ],
@@ -1434,20 +1458,33 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
   const geoPool: CustomGeometryData[] = manifest.geometries.map((gd) => {
     let positions: number[];
     if (gd.posQuant) {
-      const posSlice = readSlice(gd.posOffset, gd.vertCount * 3 * 2);
-      const qPos =
-        gd.posEnc === 'delta16-soa'
-          ? decodeDelta16SoA(posSlice, gd.vertCount)
-          : new Uint16Array(
-              posSlice.buffer.slice(posSlice.byteOffset, posSlice.byteOffset + posSlice.byteLength)
-            );
       const { min, scale, bits } = gd.posQuant;
-      const denom = bits === 10 ? 1023 : bits === 12 ? 4095 : 65535;
-      positions = new Array<number>(gd.vertCount * 3);
-      for (let i = 0; i < gd.vertCount; i++) {
-        positions[i * 3] = min[0] + (qPos[i * 3] / denom) * scale[0];
-        positions[i * 3 + 1] = min[1] + (qPos[i * 3 + 1] / denom) * scale[1];
-        positions[i * 3 + 2] = min[2] + (qPos[i * 3 + 2] / denom) * scale[2];
+      if (bits === 8) {
+        const posSlice = readSlice(gd.posOffset, gd.vertCount * 3);
+        positions = new Array<number>(gd.vertCount * 3);
+        for (let axis = 0; axis < 3; axis++) {
+          let prev = 0;
+          for (let i = 0; i < gd.vertCount; i++) {
+            const q = (prev + posSlice[axis * gd.vertCount + i]) & 0xff;
+            prev = q;
+            positions[i * 3 + axis] = min[axis] + (q / 255) * scale[axis];
+          }
+        }
+      } else {
+        const posSlice = readSlice(gd.posOffset, gd.vertCount * 3 * 2);
+        const qPos =
+          gd.posEnc === 'delta16-soa'
+            ? decodeDelta16SoA(posSlice, gd.vertCount)
+            : new Uint16Array(
+                posSlice.buffer.slice(posSlice.byteOffset, posSlice.byteOffset + posSlice.byteLength)
+              );
+        const denom = bits === 10 ? 1023 : bits === 12 ? 4095 : 65535;
+        positions = new Array<number>(gd.vertCount * 3);
+        for (let i = 0; i < gd.vertCount; i++) {
+          positions[i * 3] = min[0] + (qPos[i * 3] / denom) * scale[0];
+          positions[i * 3 + 1] = min[1] + (qPos[i * 3 + 1] / denom) * scale[1];
+          positions[i * 3 + 2] = min[2] + (qPos[i * 3 + 2] / denom) * scale[2];
+        }
       }
     } else {
       const posSlice = readSlice(gd.posOffset, gd.vertCount * 3 * 4);
