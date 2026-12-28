@@ -3004,6 +3004,7 @@ dependencies = [
 name = "threelender"
 version = "1.0.1"
 dependencies = [
+ "brotli",
  "serde",
  "serde_json",
  "tauri",

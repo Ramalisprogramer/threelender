@@ -74,6 +74,7 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
   const [recomputeNormals, setRecomputeNormals] = useState(false);
   const [halfFloatKeyframes, setHalfFloatKeyframes] = useState(false);
   const [quant12Positions, setQuant12Positions] = useState(false);
+  const [blackHoleMode, setBlackHoleMode] = useState(false);
   const [fileName, setFileName] = useState(defaultFileName);
   const [preview, setPreview] = useState<TlndrEncodeResult | null>(null);
   const [computing, setComputing] = useState(false);
@@ -95,6 +96,7 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
         recomputeNormals,
         halfFloatKeyframes,
         quant12Positions,
+        blackHoleMode,
       })
         .then((res) => {
           if (!cancelled) {
@@ -113,7 +115,7 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [open, sceneDoc, liveCamera, includeCamera, level, recomputeNormals, halfFloatKeyframes, quant12Positions]);
+  }, [open, sceneDoc, liveCamera, includeCamera, level, recomputeNormals, halfFloatKeyframes, quant12Positions, blackHoleMode]);
 
   if (!open) return null;
 
@@ -304,6 +306,19 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
                   checked={quant12Positions}
                   onChange={(e) => setQuant12Positions(e.target.checked)}
                   className="accent-[#e87a2e]"
+                />
+              </label>
+              <label className="flex items-center justify-between text-[11px] font-medium text-[#f59e0b] cursor-pointer pt-0.5">
+                <span>
+                  {isAz
+                    ? 'Qara Dəlik rejimi (Q10 + keyframe seyrəltmə + f16)'
+                    : 'Black Hole mode (Q10 + keyframe thin + f16)'}
+                </span>
+                <input
+                  type="checkbox"
+                  checked={blackHoleMode}
+                  onChange={(e) => setBlackHoleMode(e.target.checked)}
+                  className="accent-[#f59e0b]"
                 />
               </label>
             </div>

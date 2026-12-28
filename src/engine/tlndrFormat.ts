@@ -56,6 +56,8 @@ export interface TlndrEncodeOptions {
   halfFloatKeyframes?: boolean;
   /** Optional: quantize positions to 12-bit (0..4095) instead of 16-bit */
   quant12Positions?: boolean;
+  /** Optional: Black Hole extreme compression (Q10 + f16 keyframes + thin keyframes + drop normals + short token keys) */
+  blackHoleMode?: boolean;
 }
 
 export interface TlndrCameraSnapshot {
@@ -95,7 +97,7 @@ interface TlndrGeometryDesc {
   vertCount: number;
   posOffset: number;
   /** When present, positions are stored as Uint16 quantized inside [min, min + scale] instead of Float32 */
-  posQuant?: { min: Vec3; scale: Vec3; bits?: 12 | 16 };
+  posQuant?: { min: Vec3; scale: Vec3; bits?: 10 | 12 | 16 };
   /** 'delta16-soa' = per-axis delta + zigzag + high/low byte-plane split (super mode) */
   posEnc?: 'delta16-soa';
   normOffset: number; // -1 if absent
@@ -351,6 +353,20 @@ function pruneRedundantKeyframes(kfs: Keyframe[]): Keyframe[] {
  * 10 Float32s + 1 Uint8 easing = 41 bytes, or only if no custom bezier).
  * Falls back to JSON when any keyframe has a custom bezier curve.
  */
+function thinKeyframesForBlackHole(kfs: Keyframe[]): Keyframe[] {
+  if (kfs.length <= 3) return kfs;
+  const out: Keyframe[] = [kfs[0]];
+  for (let i = 1; i < kfs.length - 1; i++) {
+    // Keep every 2nd keyframe unless it's a step or custom bezier curve
+    const cur = kfs[i];
+    if (cur.easing === 'step' || cur.bezier || i % 2 === 0) {
+      out.push(cur);
+    }
+  }
+  out.push(kfs[kfs.length - 1]);
+  return out;
+}
+
 function encodeKeyframesBinary(kfs: Keyframe[], useHalfFloat = false): Uint8Array | null {
   if (kfs.length === 0) return null;
   for (const k of kfs) {
@@ -929,11 +945,12 @@ export async function encodeTlndr(
   options?: TlndrEncodeOptions
 ): Promise<TlndrEncodeResult> {
   const level: TlndrOptimizationLevel = options?.optimizationLevel ?? 'lossless';
+  const blackHole = Boolean(options?.blackHoleMode && level === 'super');
   const useQuantPos = level === 'maximum' || level === 'super';
-  const quantMax = options?.quant12Positions ? 4095 : 65535;
-  const quantBits: 12 | 16 = options?.quant12Positions ? 12 : 16;
-  const dropNormals = Boolean(options?.recomputeNormals && level !== 'lossless');
-  const useHalfFloatKf = Boolean(options?.halfFloatKeyframes && level === 'super');
+  const quantMax = blackHole ? 1023 : options?.quant12Positions ? 4095 : 65535;
+  const quantBits: 10 | 12 | 16 = blackHole ? 10 : options?.quant12Positions ? 12 : 16;
+  const dropNormals = Boolean((options?.recomputeNormals || blackHole) && level !== 'lossless');
+  const useHalfFloatKf = Boolean((options?.halfFloatKeyframes || blackHole) && level === 'super');
 
   const binaryChunks: Uint8Array[] = [];
   let binCursor = 0;
@@ -993,7 +1010,7 @@ export async function encodeTlndr(
 
     const vertCount = Math.floor(geo.positions.length / 3);
     let posOffset = 0;
-    let posQuant: { min: Vec3; scale: Vec3; bits?: 12 | 16 } | undefined;
+    let posQuant: { min: Vec3; scale: Vec3; bits?: 10 | 12 | 16 } | undefined;
 
     if (useQuantPos && vertCount >= 3) {
       let minX = Infinity, minY = Infinity, minZ = Infinity;
@@ -1027,7 +1044,11 @@ export async function encodeTlndr(
       } else {
         posOffset = pushChunk(new Uint8Array(qPos.buffer));
       }
-      posQuant = { min: [minX, minY, minZ], scale: [sx, sy, sz], ...(quantBits === 12 ? { bits: 12 as const } : {}) };
+      posQuant = {
+        min: [minX, minY, minZ],
+        scale: [sx, sy, sz],
+        ...(quantBits !== 16 ? { bits: quantBits } : {}),
+      };
       quantizedGeometries += 1;
     } else {
       const fPos = new Float32Array(vertCount * 3);
@@ -1207,7 +1228,8 @@ export async function encodeTlndr(
 
     if (level === 'super') {
       const matIndex = registerMaterial(matEntry);
-      const prunedKfs = pruneRedundantKeyframes(keyframes ?? []);
+      const baseKfs = pruneRedundantKeyframes(keyframes ?? []);
+      const prunedKfs = blackHole ? thinKeyframesForBlackHole(baseKfs) : baseKfs;
       const kfBin = encodeKeyframesBinary(prunedKfs, useHalfFloatKf);
       if (kfBin) {
         const kfOffset = pushChunk(kfBin);
@@ -1420,7 +1442,7 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
               posSlice.buffer.slice(posSlice.byteOffset, posSlice.byteOffset + posSlice.byteLength)
             );
       const { min, scale, bits } = gd.posQuant;
-      const denom = bits === 12 ? 4095 : 65535;
+      const denom = bits === 10 ? 1023 : bits === 12 ? 4095 : 65535;
       positions = new Array<number>(gd.vertCount * 3);
       for (let i = 0; i < gd.vertCount; i++) {
         positions[i * 3] = min[0] + (qPos[i * 3] / denom) * scale[0];
