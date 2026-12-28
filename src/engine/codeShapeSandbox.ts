@@ -603,10 +603,14 @@ export function buildSandboxIframeSrcDoc(): string {
       if (workerUrl) {
         try { URL.revokeObjectURL(workerUrl); } catch (_) {}
       }
-      var blob = new Blob([msg.workerScript + '\\n' + runnerBody], { type: 'text/javascript' });
-      workerUrl = URL.createObjectURL(blob);
-      ensureWorker();
-      parent.postMessage({ type: 'READY' }, '*');
+      try {
+        var blob = new Blob([msg.workerScript + '\\n' + runnerBody], { type: 'text/javascript' });
+        workerUrl = URL.createObjectURL(blob);
+        ensureWorker();
+        parent.postMessage({ type: 'READY' }, '*');
+      } catch (initErr) {
+        parent.postMessage({ type: 'INIT_ERROR', error: String(initErr) }, '*');
+      }
       return;
     }
 
@@ -921,6 +925,63 @@ export class CodeShapeSandboxClient {
 
   private readyCleanup: (() => void) | null = null;
   private readyTimer: number | null = null;
+  private directWorker: Worker | null = null;
+  private directWorkerUrl: string | null = null;
+  private workerScriptCache: string | null = null;
+
+  private ensureDirectWorker(): Worker {
+    if (this.directWorker) return this.directWorker;
+    if (!this.workerScriptCache) {
+      throw new Error('WORKER_SCRIPT_MISSING');
+    }
+    const blob = new Blob([`${this.workerScriptCache}\n${WORKER_RUNNER_BODY}`], {
+      type: 'text/javascript',
+    });
+    this.directWorkerUrl = URL.createObjectURL(blob);
+    const w = new Worker(this.directWorkerUrl);
+    w.onmessage = (evt: MessageEvent) => {
+      const data = evt.data;
+      if (!data || typeof data !== 'object' || data.type !== 'RESULT') return;
+      const entry = this.pending.get(data.id);
+      if (!entry) return;
+      window.clearTimeout(entry.timer);
+      this.pending.delete(data.id);
+      if (!data.ok || !data.payload) {
+        entry.resolve({ ok: false, error: String(data.error || 'EXECUTION_ERROR') });
+        return;
+      }
+      entry.resolve(reconstructGroupFromPayload(data.payload as SerializedCodeShapePayload));
+    };
+    w.onerror = (err) => {
+      for (const [pendingId, entry] of this.pending.entries()) {
+        window.clearTimeout(entry.timer);
+        this.pending.delete(pendingId);
+        entry.resolve({ ok: false, error: err?.message ? String(err.message) : 'WORKER_ERROR' });
+      }
+      this.killDirectWorker();
+    };
+    this.directWorker = w;
+    return w;
+  }
+
+  private killDirectWorker(): void {
+    if (this.directWorker) {
+      try {
+        this.directWorker.terminate();
+      } catch {
+        // ignore
+      }
+      this.directWorker = null;
+    }
+    if (this.directWorkerUrl) {
+      try {
+        URL.revokeObjectURL(this.directWorkerUrl);
+      } catch {
+        // ignore
+      }
+      this.directWorkerUrl = null;
+    }
+  }
 
   public ensureReady(): Promise<void> {
     if (this.disposed) return Promise.resolve();
@@ -930,6 +991,7 @@ export class CodeShapeSandboxClient {
     this.readyPromise = new Promise<void>((resolve, reject) => {
       void loadThreeCoreWorkerScript()
         .then((workerScript) => {
+          this.workerScriptCache = workerScript;
           if (this.disposed) {
             resolve();
             return;
@@ -951,9 +1013,17 @@ export class CodeShapeSandboxClient {
             iframe.removeEventListener('load', onLoad);
             this.readyCleanup = null;
             if (err && !this.disposed) {
-              this.readyPromise = null;
-              reject(err);
-              return;
+              // Fall back to direct isolated Web Worker when iframe opaque-origin Worker is blocked (e.g. Tauri WebView2)
+              try {
+                this.ensureDirectWorker();
+                this.ready = true;
+                resolve();
+                return;
+              } catch {
+                this.readyPromise = null;
+                reject(err);
+                return;
+              }
             }
             if (!this.disposed) {
               this.ready = true;
@@ -964,6 +1034,8 @@ export class CodeShapeSandboxClient {
           const onReadyMsg = (evt: MessageEvent) => {
             if (evt.source === iframe.contentWindow && evt.data?.type === 'READY') {
               finishReady();
+            } else if (evt.source === iframe.contentWindow && evt.data?.type === 'INIT_ERROR') {
+              finishReady(new Error(String(evt.data?.error || 'SANDBOX_INIT_ERROR')));
             }
           };
 
@@ -1017,7 +1089,7 @@ export class CodeShapeSandboxClient {
     } catch {
       return { id, result: { ok: false, error: 'SANDBOX_INIT_FAILED' } };
     }
-    if (this.disposed || !this.iframe?.contentWindow) {
+    if (this.disposed || (!this.iframe?.contentWindow && !this.directWorker)) {
       return { id, result: { ok: false, error: 'SANDBOX_DISPOSED' } };
     }
 
@@ -1033,11 +1105,16 @@ export class CodeShapeSandboxClient {
     const result = await new Promise<SandboxExecutionResult>((resolve) => {
       const timer = window.setTimeout(() => {
         this.pending.delete(id);
+        if (this.directWorker) this.killDirectWorker();
         resolve({ ok: false, error: 'TIMEOUT' });
       }, timeoutMs + 600);
 
       this.pending.set(id, { resolve, timer });
-      this.iframe?.contentWindow?.postMessage({ type: 'RUN', id, code, timeoutMs }, '*');
+      if (this.directWorker) {
+        this.directWorker.postMessage({ type: 'RUN', id, code });
+      } else {
+        this.iframe?.contentWindow?.postMessage({ type: 'RUN', id, code, timeoutMs }, '*');
+      }
     });
 
     return { id, result };
@@ -1057,6 +1134,7 @@ export class CodeShapeSandboxClient {
       entry.resolve({ ok: false, error: 'SANDBOX_DISPOSED' });
     }
     this.pending.clear();
+    this.killDirectWorker();
     if (this.iframe) {
       try {
         this.iframe.contentWindow?.postMessage({ type: 'DISPOSE' }, '*');
