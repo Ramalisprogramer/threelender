@@ -60,6 +60,8 @@ export interface TlndrEncodeOptions {
   blackHoleMode?: boolean;
   /** Optional: extreme 8-bit position quantization (0..255, 1 byte/axis) */
   quant8Positions?: boolean;
+  /** Optional: 4-bit per-channel color quantization + aggressive keyframe thinning (every 4th frame) */
+  ultraThinMode?: boolean;
 }
 
 export interface TlndrCameraSnapshot {
@@ -355,13 +357,13 @@ function pruneRedundantKeyframes(kfs: Keyframe[]): Keyframe[] {
  * 10 Float32s + 1 Uint8 easing = 41 bytes, or only if no custom bezier).
  * Falls back to JSON when any keyframe has a custom bezier curve.
  */
-function thinKeyframesForBlackHole(kfs: Keyframe[]): Keyframe[] {
+function thinKeyframesForBlackHole(kfs: Keyframe[], step = 2): Keyframe[] {
   if (kfs.length <= 3) return kfs;
   const out: Keyframe[] = [kfs[0]];
   for (let i = 1; i < kfs.length - 1; i++) {
-    // Keep every 2nd keyframe unless it's a step or custom bezier curve
+    // Keep every `step`-th keyframe unless it's a step or custom bezier curve
     const cur = kfs[i];
-    if (cur.easing === 'step' || cur.bezier || i % 2 === 0) {
+    if (cur.easing === 'step' || cur.bezier || i % step === 0) {
       out.push(cur);
     }
   }
@@ -948,8 +950,9 @@ export async function encodeTlndr(
 ): Promise<TlndrEncodeResult> {
   const level: TlndrOptimizationLevel = options?.optimizationLevel ?? 'lossless';
   const blackHole = Boolean(options?.blackHoleMode && level === 'super');
+  const ultraThin = Boolean(options?.ultraThinMode && level === 'super');
   const useQuantPos = level === 'maximum' || level === 'super';
-  const quantBits: 8 | 10 | 12 | 16 = options?.quant8Positions
+  const quantBits: 8 | 10 | 12 | 16 = options?.quant8Positions || ultraThin
     ? 8
     : blackHole
     ? 10
@@ -957,8 +960,8 @@ export async function encodeTlndr(
     ? 12
     : 16;
   const quantMax = quantBits === 8 ? 255 : quantBits === 10 ? 1023 : quantBits === 12 ? 4095 : 65535;
-  const dropNormals = Boolean((options?.recomputeNormals || blackHole) && level !== 'lossless');
-  const useHalfFloatKf = Boolean((options?.halfFloatKeyframes || blackHole) && level === 'super');
+  const dropNormals = Boolean((options?.recomputeNormals || blackHole || ultraThin) && level !== 'lossless');
+  const useHalfFloatKf = Boolean((options?.halfFloatKeyframes || blackHole || ultraThin) && level === 'super');
 
   const binaryChunks: Uint8Array[] = [];
   let binCursor = 0;
@@ -1121,7 +1124,8 @@ export async function encodeTlndr(
       const uCol = new Uint8Array(vertCount * 3);
       for (let i = 0; i < vertCount * 3; i++) {
         const v = geo.colors[i];
-        uCol[i] = Math.max(0, Math.min(255, Math.round((Number.isFinite(v) ? v : 1) * 255)));
+        const c8 = Math.max(0, Math.min(255, Math.round((Number.isFinite(v) ? v : 1) * 255)));
+        uCol[i] = ultraThin ? Math.round(c8 / 17) * 17 : c8;
       }
       if (level === 'super') {
         const pal = encodeColorPalette(uCol, vertCount);
@@ -1253,7 +1257,11 @@ export async function encodeTlndr(
     if (level === 'super') {
       const matIndex = registerMaterial(matEntry);
       const baseKfs = pruneRedundantKeyframes(keyframes ?? []);
-      const prunedKfs = blackHole ? thinKeyframesForBlackHole(baseKfs) : baseKfs;
+      const prunedKfs = ultraThin
+        ? thinKeyframesForBlackHole(baseKfs, 4)
+        : blackHole
+        ? thinKeyframesForBlackHole(baseKfs, 2)
+        : baseKfs;
       const kfBin = encodeKeyframesBinary(prunedKfs, useHalfFloatKf);
       if (kfBin) {
         const kfOffset = pushChunk(kfBin);

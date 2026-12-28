@@ -76,6 +76,7 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
   const [quant12Positions, setQuant12Positions] = useState(false);
   const [quant8Positions, setQuant8Positions] = useState(false);
   const [blackHoleMode, setBlackHoleMode] = useState(false);
+  const [ultraThinMode, setUltraThinMode] = useState(false);
   const [fileName, setFileName] = useState(defaultFileName);
   const [preview, setPreview] = useState<TlndrEncodeResult | null>(null);
   const [computing, setComputing] = useState(false);
@@ -99,6 +100,7 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
         quant12Positions,
         quant8Positions,
         blackHoleMode,
+        ultraThinMode,
       })
         .then((res) => {
           if (!cancelled) {
@@ -117,7 +119,7 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [open, sceneDoc, liveCamera, includeCamera, level, recomputeNormals, halfFloatKeyframes, quant12Positions, quant8Positions, blackHoleMode]);
+  }, [open, sceneDoc, liveCamera, includeCamera, level, recomputeNormals, halfFloatKeyframes, quant12Positions, quant8Positions, blackHoleMode, ultraThinMode]);
 
   if (!open) return null;
 
@@ -334,6 +336,19 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
                   checked={quant8Positions}
                   onChange={(e) => setQuant8Positions(e.target.checked)}
                   className="accent-[#f59e0b]"
+                />
+              </label>
+              <label className="flex items-center justify-between text-[11px] font-medium text-[#fb7185] cursor-pointer">
+                <span>
+                  {isAz
+                    ? 'Ultra-Thin (4-bit rəng + 1/4 keyframe + Q8)'
+                    : 'Ultra-Thin (4-bit colors + 1/4 keyframes + Q8)'}
+                </span>
+                <input
+                  type="checkbox"
+                  checked={ultraThinMode}
+                  onChange={(e) => setUltraThinMode(e.target.checked)}
+                  className="accent-[#fb7185]"
                 />
               </label>
             </div>
