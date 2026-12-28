@@ -89,7 +89,7 @@ Note: Each keyframe's easing controls the transition FROM that keyframe TO the n
 
 ## 2. Architecture
 
-- **Threelender App:** `C:\Users\User\Downloads\threelender`
+- **Threelender App:** `C:\My pythons\threelender`
 - **Desktop `.exe` MCP Bridge (Rust / Tauri v2):** `http://127.0.0.1:3847/api/mcp` (`GET /api/mcp/health`)
 - **Vite Dev Server & MCP Bridge:** `http://127.0.0.1:3000/api/mcp`
 - **MCP Server (stdio):** `C:\MCP\Threelender-MCP\server.py`
@@ -114,7 +114,7 @@ AI / MCP Client  --(stdio)-->  C:\MCP\Threelender-MCP\server.py
 ## 3. Starting Threelender
 
 ```powershell
-cd C:\Users\User\Downloads\threelender
+cd "C:\My pythons\threelender"
 npm run dev
 ```
 
