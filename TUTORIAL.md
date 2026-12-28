@@ -89,14 +89,14 @@ Note: Each keyframe's easing controls the transition FROM that keyframe TO the n
 
 ## 2. Architecture
 
-- **Threelender App:** `C:\My pythons\threelender`
+- **Threelender App:** `<path-to-threelender>` (your cloned repo folder)
 - **Desktop `.exe` MCP Bridge (Rust / Tauri v2):** `http://127.0.0.1:3847/api/mcp` (`GET /api/mcp/health`)
 - **Vite Dev Server & MCP Bridge:** `http://127.0.0.1:3000/api/mcp`
-- **MCP Server (stdio):** `C:\MCP\Threelender-MCP\server.py`
-- **Python Runtime (with `mcp` & `httpx`):** `C:\MCP\Blender-MCP\.venv\Scripts\python.exe`
+- **MCP Server (stdio):** `<path-to-threelender-mcp>/server.py`
+- **Python Runtime (with `mcp` & `httpx`):** `<path-to-python>`
 
 ```text
-AI / MCP Client  --(stdio)-->  C:\MCP\Threelender-MCP\server.py
+AI / MCP Client  --(stdio)-->  <path-to-threelender-mcp>/server.py
                                       |
                                  (HTTP POST)
                                       v
@@ -114,7 +114,7 @@ AI / MCP Client  --(stdio)-->  C:\MCP\Threelender-MCP\server.py
 ## 3. Starting Threelender
 
 ```powershell
-cd "C:\My pythons\threelender"
+cd threelender
 npm run dev
 ```
 
@@ -124,15 +124,15 @@ Open **`http://localhost:3000`** in a browser tab and keep it open while sending
 
 ## 4. MCP Client Configuration
 
-Add the following entry to your MCP client config (for Antigravity: `C:\Users\User\.gemini\config\mcp_config.json`):
+Add the following entry to your MCP client config (for Antigravity: `~/.gemini/config/mcp_config.json` on macOS/Linux or `%USERPROFILE%\.gemini\config\mcp_config.json` on Windows):
 
 ```json
 {
   "mcpServers": {
     "threelender": {
-      "command": "C:\\MCP\\Blender-MCP\\.venv\\Scripts\\python.exe",
+      "command": "<path-to-python>",
       "args": [
-        "C:\\MCP\\Threelender-MCP\\server.py"
+        "<path-to-threelender-mcp>/server.py"
       ]
     }
   }
@@ -241,4 +241,4 @@ Invoke-RestMethod -Uri "http://127.0.0.1:3000/api/mcp/command" `
 2. **`504 Timed out waiting for Threelender browser tab`:**
    - `npm run dev` is running, but no browser tab has `http://localhost:3000` open (or the tab needs a refresh with `F5`).
 3. **Different port (e.g. `3001`):**
-   - If port `3000` is busy and Vite starts on another port, update `BASE_URL` in `C:\MCP\Threelender-MCP\server.py`.
+   - If port `3000` is busy and Vite starts on another port, update `BASE_URL` in your MCP `server.py`.
