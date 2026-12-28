@@ -121,8 +121,8 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
   const jsonKb = (jsonBytes / 1024).toFixed(1);
   const savedPct =
     preview && jsonBytes > 0
-      ? Math.max(0, Math.round(((jsonBytes - preview.stats.compressedBytes) / jsonBytes) * 100))
-      : 0;
+      ? Math.min(99.99, Math.max(0, ((jsonBytes - preview.stats.compressedBytes) / jsonBytes) * 100)).toFixed(2)
+      : '0.00';
   const hasVertexColors = sceneDoc.objects.some(
     (o) => o.customGeometry?.colors && o.customGeometry.colors.length > 0
   );
