@@ -235,19 +235,19 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
                 JSON: <span className="font-mono text-[#c9cfd9]">{jsonKb} KB</span>
               </div>
               <div>
-                {isAz ? 'Unikal mesh' : 'Unique meshes'}:{' '}
+                {fs.tlndrUniqueMeshes}:{' '}
                 <span className="font-mono text-[#c9cfd9]">
                   {preview?.stats.uniqueGeometries ?? '—'}
                 </span>
               </div>
               <div>
-                {isAz ? 'Parametrik bərpa' : 'Parametric'}:{' '}
+                {fs.tlndrParametric}:{' '}
                 <span className="font-mono text-[#c9cfd9]">
                   {preview?.stats.parametricRestored ?? 0}
                 </span>
               </div>
               <div>
-                {isAz ? 'Q16 kvantlaşmış' : 'Q16 quantized'}:{' '}
+                {fs.tlndrQuantized}:{' '}
                 <span className="font-mono text-[#c9cfd9]">
                   {preview?.stats.quantizedGeometries ?? 0}
                 </span>
@@ -261,21 +261,20 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
               )}
               {hasVertexColors && (
                 <span className="flex items-center gap-1">
-                  <Check className="h-3 w-3" /> {isAz ? 'Vertex rəngləri' : 'Vertex colors'}
+                  <Check className="h-3 w-3" /> {fs.tlndrVertexColors}
                 </span>
               )}
               <span className="flex items-center gap-1">
                 <Check className="h-3 w-3" /> {sceneDoc.fps} FPS
               </span>
               <span className="flex items-center gap-1">
-                <Check className="h-3 w-3" /> {sceneDoc.objects.length}{' '}
-                {isAz ? 'obyekt' : 'objects'}
+                <Check className="h-3 w-3" /> {sceneDoc.objects.length} {fs.tlndrObjectsUnit}
               </span>
             </div>
           </div>
 
           <label className="flex items-center justify-between text-xs text-[#c2c7d0] cursor-pointer">
-            <span>{isAz ? 'Cari kamera bucağını saxla' : 'Include live camera view'}</span>
+            <span>{fs.tlndrIncludeCamera}</span>
             <input
               type="checkbox"
               checked={includeCamera}
@@ -286,7 +285,7 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
           {level === 'super' && (
             <div className="space-y-1.5 border-t border-[#262a33] pt-2">
               <label className="flex items-center justify-between text-[11px] text-[#b5bcc8] cursor-pointer">
-                <span>{isAz ? 'Normalları sil (açanda yenidən hesabla)' : 'Drop normals (recompute on load)'}</span>
+                <span>{fs.tlndrDropNormals}</span>
                 <input
                   type="checkbox"
                   checked={recomputeNormals}
@@ -295,7 +294,7 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
                 />
               </label>
               <label className="flex items-center justify-between text-[11px] text-[#b5bcc8] cursor-pointer">
-                <span>{isAz ? 'Float16 keyframe-lər (yarı həcm)' : 'Float16 keyframes (half size)'}</span>
+                <span>{fs.tlndrFloat16Kf}</span>
                 <input
                   type="checkbox"
                   checked={halfFloatKeyframes}
@@ -304,7 +303,7 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
                 />
               </label>
               <label className="flex items-center justify-between text-[11px] text-[#b5bcc8] cursor-pointer">
-                <span>{isAz ? 'Q12 pozisiyalar (Q16 əvəzinə 12-bit)' : 'Q12 positions (12-bit instead of Q16)'}</span>
+                <span>{fs.tlndrQuant12}</span>
                 <input
                   type="checkbox"
                   checked={quant12Positions}
@@ -313,11 +312,7 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
                 />
               </label>
               <label className="flex items-center justify-between text-[11px] font-medium text-[#f59e0b] cursor-pointer pt-0.5">
-                <span>
-                  {isAz
-                    ? 'Qara Dəlik rejimi (Q10 + keyframe seyrəltmə + f16)'
-                    : 'Black Hole mode (Q10 + keyframe thin + f16)'}
-                </span>
+                <span>{fs.tlndrBlackHole}</span>
                 <input
                   type="checkbox"
                   checked={blackHoleMode}
@@ -326,11 +321,7 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
                 />
               </label>
               <label className="flex items-center justify-between text-[11px] text-[#f59e0b]/90 cursor-pointer">
-                <span>
-                  {isAz
-                    ? 'Q8 ekstremal pozisiyalar (1 bayt/ox)'
-                    : 'Q8 extreme positions (1 byte/axis)'}
-                </span>
+                <span>{fs.tlndrQuant8}</span>
                 <input
                   type="checkbox"
                   checked={quant8Positions}
@@ -339,11 +330,7 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
                 />
               </label>
               <label className="flex items-center justify-between text-[11px] font-medium text-[#fb7185] cursor-pointer">
-                <span>
-                  {isAz
-                    ? 'Ultra-Thin (4-bit rəng + 1/4 keyframe + Q8)'
-                    : 'Ultra-Thin (4-bit colors + 1/4 keyframes + Q8)'}
-                </span>
+                <span>{fs.tlndrUltraThin}</span>
                 <input
                   type="checkbox"
                   checked={ultraThinMode}

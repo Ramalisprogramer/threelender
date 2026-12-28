@@ -33,6 +33,20 @@ export interface FeatureStrings {
   audioTooLargeToast: string;
   audioUnsupportedToast: string;
   audioAddedToast: string;
+  // .tlndr advanced params
+  tlndrIncludeCamera: string;
+  tlndrDropNormals: string;
+  tlndrFloat16Kf: string;
+  tlndrQuant12: string;
+  tlndrBlackHole: string;
+  tlndrQuant8: string;
+  tlndrUltraThin: string;
+  tlndrUniqueMeshes: string;
+  tlndrParametric: string;
+  tlndrQuantized: string;
+  tlndrVertexColors: string;
+  tlndrObjectsUnit: string;
+  tlndrEstimatedSize: string;
 }
 
 const EN_FEATURES: FeatureStrings = {
@@ -65,6 +79,19 @@ const EN_FEATURES: FeatureStrings = {
   audioTooLargeToast: 'Audio file is too large (max 32 MB)',
   audioUnsupportedToast: 'Unsupported audio format (use MP3, WAV, OGG, M4A, or WebM)',
   audioAddedToast: 'Audio track added to timeline',
+  tlndrIncludeCamera: 'Include live camera view',
+  tlndrDropNormals: 'Drop normals (recompute on load)',
+  tlndrFloat16Kf: 'Float16 keyframes (half size)',
+  tlndrQuant12: 'Q12 positions (12-bit instead of Q16)',
+  tlndrBlackHole: 'Black Hole mode (Q10 + keyframe thin + f16)',
+  tlndrQuant8: 'Q8 extreme positions (1 byte/axis)',
+  tlndrUltraThin: 'Ultra-Thin (4-bit colors + 1/4 keyframes + Q8)',
+  tlndrUniqueMeshes: 'Unique meshes',
+  tlndrParametric: 'Parametric',
+  tlndrQuantized: 'Quantized',
+  tlndrVertexColors: 'Vertex colors',
+  tlndrObjectsUnit: 'objects',
+  tlndrEstimatedSize: 'Estimated size',
 };
 
 const AZ_FEATURES: FeatureStrings = {
@@ -97,6 +124,19 @@ const AZ_FEATURES: FeatureStrings = {
   audioTooLargeToast: 'Audio fayl çox böyükdür (maksimum 32 MB)',
   audioUnsupportedToast: 'Dəstəklənməyən audio formatı (MP3, WAV, OGG, M4A və ya WebM)',
   audioAddedToast: 'Audio trek timeline-a əlavə olundu',
+  tlndrIncludeCamera: 'Cari kamera bucağını saxla',
+  tlndrDropNormals: 'Normalları sil (açanda yenidən hesabla)',
+  tlndrFloat16Kf: 'Float16 keyframe-lər (yarı həcm)',
+  tlndrQuant12: 'Q12 pozisiyalar (Q16 əvəzinə 12-bit)',
+  tlndrBlackHole: 'Qara Dəlik rejimi (Q10 + keyframe seyrəltmə + f16)',
+  tlndrQuant8: 'Q8 ekstremal pozisiyalar (1 bayt/ox)',
+  tlndrUltraThin: 'Ultra-Thin (4-bit rəng + 1/4 keyframe + Q8)',
+  tlndrUniqueMeshes: 'Unikal mesh',
+  tlndrParametric: 'Parametrik',
+  tlndrQuantized: 'Kvantlaşmış',
+  tlndrVertexColors: 'Vertex rəngləri',
+  tlndrObjectsUnit: 'obyekt',
+  tlndrEstimatedSize: 'Təxmini ölçü',
 };
 
 export function getFeatureStrings(lang: LanguageCode): FeatureStrings {
