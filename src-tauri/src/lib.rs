@@ -277,6 +277,30 @@ fn tlndr_brotli_decompress(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+#[tauri::command]
+fn tlndr_lzma2_compress(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    if bytes.is_empty() || bytes.len() > MAX_STARTUP_FILE_BYTES as usize {
+        return Err("INVALID_SIZE".to_string());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut cursor = std::io::Cursor::new(bytes.as_slice());
+    lzma_rs::lzma2_compress(&mut cursor, &mut out)
+        .map_err(|e| format!("LZMA2_COMPRESS_ERROR:{e}"))?;
+    Ok(out)
+}
+
+#[tauri::command]
+fn tlndr_lzma2_decompress(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    if bytes.is_empty() || bytes.len() > MAX_STARTUP_FILE_BYTES as usize {
+        return Err("INVALID_SIZE".to_string());
+    }
+    let mut out = Vec::new();
+    let mut cursor = std::io::Cursor::new(bytes.as_slice());
+    lzma_rs::lzma2_decompress(&mut cursor, &mut out)
+        .map_err(|e| format!("LZMA2_DECOMPRESS_ERROR:{e}"))?;
+    Ok(out)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let startup_path = find_startup_tlndr_arg();
@@ -289,7 +313,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             take_startup_tlndr,
             tlndr_brotli_compress,
-            tlndr_brotli_decompress
+            tlndr_brotli_decompress,
+            tlndr_lzma2_compress,
+            tlndr_lzma2_decompress
         ])
         .run(tauri::generate_context!())
         .expect("error while running Threelender desktop application");

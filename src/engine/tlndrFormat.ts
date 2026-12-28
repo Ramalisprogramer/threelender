@@ -36,10 +36,14 @@ import { recognizeGeometryMath } from './mathRecognizer';
 
 export const TLNDR_EXTENSION = '.tlndr';
 export const TLNDR_MAGIC = 0x444e4c54; // 'TLND' little-endian
-export const TLNDR_VERSION = 1;
+export const TLNDR_VERSION_V1 = 1;
+export const TLNDR_VERSION = 2;
+const TLNDR_V2_HEADER_BYTES = 24;
 const MAX_TLNDR_UNCOMPRESSED_BYTES = 128 * 1024 * 1024; // 128 MB safety cap
 
 export type TlndrOptimizationLevel = 'lossless' | 'balanced' | 'maximum' | 'super';
+export type TlndrEntropyCodec = 'auto' | 'deflate' | 'brotli' | 'lzma2';
+export type TlndrCompFlag = 0 | 1 | 2 | 3; // 0=none, 1=deflate-raw, 2=brotli-11, 3=lzma2
 
 export const TLNDR_OPTIMIZATION_LEVELS: TlndrOptimizationLevel[] = [
   'lossless',
@@ -48,20 +52,44 @@ export const TLNDR_OPTIMIZATION_LEVELS: TlndrOptimizationLevel[] = [
   'super',
 ];
 
+export interface TlndrGuardrailFallbacks {
+  positionsToFloat32: number;
+  normalsToFloat32: number;
+  colorsToRawRgb: number;
+  keyframesToJson: number;
+  keyframesToFloat32: number;
+  indicesToRaw: number;
+  reasons: string[];
+}
+
 export interface TlndrEncodeOptions {
   optimizationLevel?: TlndrOptimizationLevel;
-  /** Optional: drop normal buffer and recompute smooth normals on decode */
+  /** Entropy codec for v2 separate block compression (default: 'auto' -> Brotli-11 in super, DEFLATE otherwise) */
+  entropyCodec?: TlndrEntropyCodec;
+  /** Experimental/Lossy: drop normal buffer and recompute smooth normals on decode */
   recomputeNormals?: boolean;
-  /** Optional: encode keyframe transforms as IEEE-754 Float16 (half size) */
+  /** Experimental/Lossy: encode keyframe transforms as IEEE-754 Float16 (half size) */
   halfFloatKeyframes?: boolean;
-  /** Optional: quantize positions to 12-bit (0..4095) instead of 16-bit */
+  /** Experimental/Lossy: quantize positions to 12-bit (0..4095) instead of 16-bit */
   quant12Positions?: boolean;
-  /** Optional: Black Hole extreme compression (Q10 + f16 keyframes + thin keyframes + drop normals + short token keys) */
+  /** Experimental/Lossy: Black Hole extreme compression (Q10 + f16 keyframes + thin keyframes + drop normals) */
   blackHoleMode?: boolean;
-  /** Optional: extreme 8-bit position quantization (0..255, 1 byte/axis) */
+  /** Experimental/Lossy: extreme 8-bit position quantization (0..255, 1 byte/axis) */
   quant8Positions?: boolean;
-  /** Optional: 4-bit per-channel color quantization + aggressive keyframe thinning (every 4th frame) */
+  /** Experimental/Lossy: 4-bit per-channel color quantization + aggressive keyframe thinning (every 4th frame) */
   ultraThinMode?: boolean;
+}
+
+export function hasLossyTlndrOptions(options?: TlndrEncodeOptions): boolean {
+  if (!options) return false;
+  return Boolean(
+    options.recomputeNormals ||
+      options.halfFloatKeyframes ||
+      options.quant12Positions ||
+      options.quant8Positions ||
+      options.blackHoleMode ||
+      options.ultraThinMode
+  );
 }
 
 export interface TlndrCameraSnapshot {
@@ -79,9 +107,20 @@ export interface TlndrEncodeResult {
     dedupedGeometries: number;
     uniqueAssets: number;
     optimizationLevel: TlndrOptimizationLevel;
+    formatVersion: number;
+    manifestCompFlag: TlndrCompFlag;
+    binCompFlag: TlndrCompFlag;
+    manifestUncompressedBytes: number;
+    manifestCompressedBytes: number;
+    binUncompressedBytes: number;
+    binCompressedBytes: number;
     parametricRestored: number;
     weldedMeshes: number;
     quantizedGeometries: number;
+    staticTracksPruned: number;
+    redundantKeyframesPruned: number;
+    lossyOptionsActive: boolean;
+    guardrailFallbacks: TlndrGuardrailFallbacks;
   };
 }
 
@@ -94,6 +133,9 @@ export interface TlndrDecodeResult {
     uniqueGeometries: number;
     uniqueAssets: number;
     optimizationLevel?: TlndrOptimizationLevel;
+    formatVersion: number;
+    manifestCompFlag: TlndrCompFlag;
+    binCompFlag: TlndrCompFlag;
   };
 }
 
@@ -117,6 +159,7 @@ interface TlndrGeometryDesc {
   idxOffset: number; // -1 if absent
   idxType: 0 | 1 | 2; // 0=none, 1=Uint16, 2=Uint32
   idxCount: number;
+  idxByteLength?: number;
   /** 'delta-varint' = zigzag delta + LEB128 varint encoded indices (super mode) */
   idxEnc?: 'delta-varint';
 }
@@ -320,6 +363,62 @@ function decodeColorPalette(bytes: Uint8Array, vertCount: number, paletteCount: 
 
 function vec3Exact(a: Vec3, b: Vec3): boolean {
   return a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+}
+
+function isTrackStaticAtBase(kfs: Keyframe[], obj: SceneObjectData): boolean {
+  if (kfs.length === 0) return false;
+  for (const k of kfs) {
+    if (k.bezier) return false;
+    if (
+      !vec3Exact(k.position, obj.position) ||
+      !vec3Exact(k.rotation, obj.rotation) ||
+      !vec3Exact(k.scale, obj.scale)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function canonicalStableJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalStableJson).join(',')}]`;
+  const rec = value as Record<string, unknown>;
+  const keys = Object.keys(rec)
+    .filter((k) => rec[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalStableJson(rec[k])}`).join(',')}}`;
+}
+
+function hasHalfFloatOverflow(kfs: Keyframe[]): boolean {
+  for (const k of kfs) {
+    const vals = [...k.position, ...k.rotation, ...k.scale];
+    for (let i = 0; i < vals.length; i++) {
+      if (!Number.isFinite(vals[i]) || Math.abs(vals[i]) > 65504) return true;
+    }
+  }
+  return false;
+}
+
+function verifyNormalQuantMaxAngleDeg(orig: number[], qNorm: Int8Array): number {
+  let maxDeg = 0;
+  const vertCount = Math.floor(orig.length / 3);
+  for (let i = 0; i < vertCount; i++) {
+    const ox = orig[i * 3];
+    const oy = orig[i * 3 + 1];
+    const oz = orig[i * 3 + 2];
+    const oLen = Math.hypot(ox, oy, oz);
+    if (!Number.isFinite(oLen) || oLen < 1e-4) continue;
+    const dx = qNorm[i * 3] / 127;
+    const dy = qNorm[i * 3 + 1] / 127;
+    const dz = qNorm[i * 3 + 2] / 127;
+    const dLen = Math.hypot(dx, dy, dz);
+    if (!Number.isFinite(dLen) || dLen < 1e-4) return 180;
+    const dot = Math.max(-1, Math.min(1, (ox * dx + oy * dy + oz * dz) / (oLen * dLen)));
+    const deg = (Math.acos(dot) * 180) / Math.PI;
+    if (deg > maxDeg) maxDeg = deg;
+  }
+  return maxDeg;
 }
 
 function pruneRedundantKeyframes(kfs: Keyframe[]): Keyframe[] {
@@ -553,63 +652,183 @@ function binaryToDataUrl(bytes: Uint8Array, mime: string): string {
   return `data:${mime};base64,${btoa(bin)}`;
 }
 
-async function compressBrotliViaTauri(data: Uint8Array): Promise<Uint8Array | null> {
-  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return null;
-  try {
-    const { invoke } = await import('@tauri-apps/api/core');
-    const out = await invoke<number[]>('tlndr_brotli_compress', { bytes: Array.from(data) });
-    if (Array.isArray(out) && out.length > 0 && out.length < data.byteLength) {
-      return new Uint8Array(out);
-    }
+async function getNodeZlib(): Promise<typeof import('node:zlib') | null> {
+  if (typeof window !== 'undefined' || typeof process === 'undefined' || !process.versions?.node) {
     return null;
+  }
+  try {
+    const spec = 'node:zlib';
+    return (await import(/* @vite-ignore */ spec)) as typeof import('node:zlib');
   } catch {
     return null;
   }
+}
+
+async function compressBrotliViaTauri(data: Uint8Array): Promise<Uint8Array | null> {
+  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const out = await invoke<number[]>('tlndr_brotli_compress', { bytes: Array.from(data) });
+      if (Array.isArray(out) && out.length > 0 && out.length < data.byteLength) {
+        return new Uint8Array(out);
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  const zlib = await getNodeZlib();
+  if (zlib && typeof zlib.brotliCompressSync === 'function') {
+    try {
+      const out = zlib.brotliCompressSync(data, {
+        params: {
+          [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
+          [zlib.constants.BROTLI_PARAM_LGWIN]: 22,
+        },
+      });
+      const u8 = new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+      return u8.byteLength < data.byteLength ? u8 : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 async function decompressBrotliViaTauri(data: Uint8Array): Promise<Uint8Array> {
-  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
-    throw new Error('TLNDR_BROTLI_REQUIRES_DESKTOP');
+  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const out = await invoke<number[]>('tlndr_brotli_decompress', { bytes: Array.from(data) });
+    return new Uint8Array(out);
   }
-  const { invoke } = await import('@tauri-apps/api/core');
-  const out = await invoke<number[]>('tlndr_brotli_decompress', { bytes: Array.from(data) });
-  return new Uint8Array(out);
+  const zlib = await getNodeZlib();
+  if (zlib && typeof zlib.brotliDecompressSync === 'function') {
+    const out = zlib.brotliDecompressSync(data);
+    return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+  }
+  throw new Error('TLNDR_BROTLI_REQUIRES_DESKTOP');
+}
+
+async function compressLzma2ViaTauri(data: Uint8Array): Promise<Uint8Array | null> {
+  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const out = await invoke<number[]>('tlndr_lzma2_compress', { bytes: Array.from(data) });
+      if (Array.isArray(out) && out.length > 0 && out.length < data.byteLength) {
+        return new Uint8Array(out);
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function decompressLzma2ViaTauri(data: Uint8Array): Promise<Uint8Array> {
+  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    const { invoke } = await import('@tauri-apps/api/core');
+    const out = await invoke<number[]>('tlndr_lzma2_decompress', { bytes: Array.from(data) });
+    return new Uint8Array(out);
+  }
+  throw new Error('TLNDR_LZMA2_REQUIRES_DESKTOP');
 }
 
 async function compressDeflateRaw(data: Uint8Array): Promise<{ compressed: boolean; bytes: Uint8Array }> {
-  if (typeof CompressionStream === 'undefined') {
-    return { compressed: false, bytes: data };
-  }
-  try {
-    const cs = new CompressionStream('deflate-raw');
-    const writer = cs.writable.getWriter();
-    const copy = new Uint8Array(data.byteLength);
-    copy.set(data);
-    void writer.write(copy).then(() => writer.close());
-    const resp = new Response(cs.readable);
-    const outBuf = await resp.arrayBuffer();
-    const out = new Uint8Array(outBuf);
-    if (out.byteLength < data.byteLength) {
-      return { compressed: true, bytes: out };
+  if (data.byteLength === 0) return { compressed: false, bytes: data };
+  if (typeof CompressionStream !== 'undefined') {
+    try {
+      const cs = new CompressionStream('deflate-raw');
+      const writer = cs.writable.getWriter();
+      const copy = new Uint8Array(data.byteLength);
+      copy.set(data);
+      void writer.write(copy).then(() => writer.close());
+      const resp = new Response(cs.readable);
+      const outBuf = await resp.arrayBuffer();
+      const out = new Uint8Array(outBuf);
+      if (out.byteLength < data.byteLength) {
+        return { compressed: true, bytes: out };
+      }
+      return { compressed: false, bytes: data };
+    } catch {
+      // Fallback below
     }
-    return { compressed: false, bytes: data };
-  } catch {
-    return { compressed: false, bytes: data };
   }
+  const zlib = await getNodeZlib();
+  if (zlib && typeof zlib.deflateRawSync === 'function') {
+    const out = zlib.deflateRawSync(data, { level: 9 });
+    const u8 = new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+    if (u8.byteLength < data.byteLength) return { compressed: true, bytes: u8 };
+  }
+  return { compressed: false, bytes: data };
 }
 
 async function decompressDeflateRaw(data: Uint8Array): Promise<Uint8Array> {
-  if (typeof DecompressionStream === 'undefined') {
-    throw new Error('TLNDR_DEFLATE_UNSUPPORTED');
+  if (data.byteLength === 0) return new Uint8Array(0);
+  if (typeof DecompressionStream !== 'undefined') {
+    const ds = new DecompressionStream('deflate-raw');
+    const writer = ds.writable.getWriter();
+    const copy = new Uint8Array(data.byteLength);
+    copy.set(data);
+    void writer.write(copy).then(() => writer.close());
+    const resp = new Response(ds.readable);
+    const outBuf = await resp.arrayBuffer();
+    return new Uint8Array(outBuf);
   }
-  const ds = new DecompressionStream('deflate-raw');
-  const writer = ds.writable.getWriter();
-  const copy = new Uint8Array(data.byteLength);
-  copy.set(data);
-  void writer.write(copy).then(() => writer.close());
-  const resp = new Response(ds.readable);
-  const outBuf = await resp.arrayBuffer();
-  return new Uint8Array(outBuf);
+  const zlib = await getNodeZlib();
+  if (zlib && typeof zlib.inflateRawSync === 'function') {
+    const out = zlib.inflateRawSync(data);
+    return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+  }
+  throw new Error('TLNDR_DEFLATE_UNSUPPORTED');
+}
+
+async function compressBlock(
+  data: Uint8Array,
+  codec: TlndrEntropyCodec,
+  isSuper: boolean
+): Promise<{ flag: TlndrCompFlag; bytes: Uint8Array }> {
+  if (data.byteLength === 0) return { flag: 0, bytes: data };
+  const effective: TlndrEntropyCodec =
+    codec === 'auto' ? (isSuper ? 'brotli' : 'deflate') : codec;
+
+  let bestFlag: TlndrCompFlag = 0;
+  let bestBytes: Uint8Array = data;
+  const consider = (flag: TlndrCompFlag, candidate: Uint8Array | null) => {
+    if (candidate && candidate.byteLength > 0 && candidate.byteLength < bestBytes.byteLength) {
+      bestFlag = flag;
+      bestBytes = candidate;
+    }
+  };
+
+  if (effective === 'lzma2') {
+    consider(3, await compressLzma2ViaTauri(data));
+    if (bestFlag === 0) consider(2, await compressBrotliViaTauri(data));
+    if (bestFlag === 0) {
+      const def = await compressDeflateRaw(data);
+      if (def.compressed) consider(1, def.bytes);
+    }
+    return { flag: bestFlag, bytes: bestBytes };
+  }
+
+  if (effective === 'brotli') {
+    consider(2, await compressBrotliViaTauri(data));
+    const def = await compressDeflateRaw(data);
+    if (def.compressed) consider(1, def.bytes);
+    return { flag: bestFlag, bytes: bestBytes };
+  }
+
+  const def = await compressDeflateRaw(data);
+  if (def.compressed) consider(1, def.bytes);
+  return { flag: bestFlag, bytes: bestBytes };
+}
+
+async function decompressBlock(data: Uint8Array, flag: number): Promise<Uint8Array> {
+  if (flag === 0) return data;
+  if (flag === 1) return decompressDeflateRaw(data);
+  if (flag === 2) return decompressBrotliViaTauri(data);
+  if (flag === 3) return decompressLzma2ViaTauri(data);
+  throw new Error(`TLNDR_UNSUPPORTED_COMP_FLAG:${flag}`);
 }
 
 export function isTlndrBuffer(buffer: ArrayBuffer): boolean {
@@ -753,7 +972,7 @@ function extractAxisAlignedBoxesFromGeo(
     const sz = maxZ - minZ;
     if (sx < 1e-4 || sy < 1e-4 || sz < 1e-4) continue;
     const diag = Math.hypot(sx, sy, sz);
-    const tol = Math.max(1e-4, diag * 0.002);
+    const tol = Math.max(1e-5, diag * 1e-4);
 
     // Every vertex must sit precisely on one of the 8 corners of [min, max]
     let allOnCorners = true;
@@ -949,9 +1168,14 @@ export async function encodeTlndr(
   options?: TlndrEncodeOptions
 ): Promise<TlndrEncodeResult> {
   const level: TlndrOptimizationLevel = options?.optimizationLevel ?? 'lossless';
-  const blackHole = Boolean(options?.blackHoleMode && level === 'super');
-  const ultraThin = Boolean(options?.ultraThinMode && level === 'super');
-  const useQuantPos = level === 'maximum' || level === 'super';
+  const entropyCodec: TlndrEntropyCodec = options?.entropyCodec ?? 'auto';
+  const isLossyAllowed = level !== 'lossless';
+  const blackHole = Boolean(options?.blackHoleMode && isLossyAllowed);
+  const ultraThin = Boolean(options?.ultraThinMode && isLossyAllowed);
+  const useQuantPos =
+    level === 'maximum' ||
+    level === 'super' ||
+    Boolean(isLossyAllowed && (options?.quant12Positions || options?.quant8Positions || blackHole || ultraThin));
   const quantBits: 8 | 10 | 12 | 16 = options?.quant8Positions || ultraThin
     ? 8
     : blackHole
@@ -960,22 +1184,47 @@ export async function encodeTlndr(
     ? 12
     : 16;
   const quantMax = quantBits === 8 ? 255 : quantBits === 10 ? 1023 : quantBits === 12 ? 4095 : 65535;
-  const dropNormals = Boolean((options?.recomputeNormals || blackHole || ultraThin) && level !== 'lossless');
-  const useHalfFloatKf = Boolean((options?.halfFloatKeyframes || blackHole || ultraThin) && level === 'super');
+  const dropNormals = Boolean((options?.recomputeNormals || blackHole || ultraThin) && isLossyAllowed);
+  const useHalfFloatKf = Boolean((options?.halfFloatKeyframes || blackHole || ultraThin) && isLossyAllowed);
+  const lossyOptionsActive = isLossyAllowed && hasLossyTlndrOptions(options);
 
-  const binaryChunks: Uint8Array[] = [];
-  let binCursor = 0;
+  const guardrails: TlndrGuardrailFallbacks = {
+    positionsToFloat32: 0,
+    normalsToFloat32: 0,
+    colorsToRawRgb: 0,
+    keyframesToJson: 0,
+    keyframesToFloat32: 0,
+    indicesToRaw: 0,
+    reasons: [],
+  };
+  const recordFallbackReason = (reason: string) => {
+    if (!guardrails.reasons.includes(reason)) guardrails.reasons.push(reason);
+  };
 
-  const pushChunk = (bytes: Uint8Array): number => {
-    const offset = align4(binCursor);
-    if (offset > binCursor) {
-      binaryChunks.push(new Uint8Array(offset - binCursor));
-      binCursor = offset;
+  // Stream-grouped binary lanes keep homogeneous bytes contiguous for Brotli/LZMA2/DEFLATE
+  type LaneId = 'pos' | 'norm' | 'uv' | 'col' | 'idx' | 'kf' | 'assets';
+  const LANE_ORDER: LaneId[] = ['pos', 'norm', 'uv', 'col', 'idx', 'kf', 'assets'];
+  const lanes: Record<LaneId, { chunks: Uint8Array[]; cursor: number }> = {
+    pos: { chunks: [], cursor: 0 },
+    norm: { chunks: [], cursor: 0 },
+    uv: { chunks: [], cursor: 0 },
+    col: { chunks: [], cursor: 0 },
+    idx: { chunks: [], cursor: 0 },
+    kf: { chunks: [], cursor: 0 },
+    assets: { chunks: [], cursor: 0 },
+  };
+  const pushToLane = (lane: LaneId, bytes: Uint8Array): number => {
+    const l = lanes[lane];
+    const offset = align4(l.cursor);
+    if (offset > l.cursor) {
+      l.chunks.push(new Uint8Array(offset - l.cursor));
+      l.cursor = offset;
     }
-    binaryChunks.push(bytes);
-    binCursor += bytes.byteLength;
+    l.chunks.push(bytes);
+    l.cursor += bytes.byteLength;
     return offset;
   };
+  const laneFixups: { lane: LaneId; apply: (base: number) => void }[] = [];
 
   // Deduplicated media asset pool (Custom Skybox + diffuse/normal maps)
   const assetUrlToIdx = new Map<string, number>();
@@ -986,13 +1235,15 @@ export async function encodeTlndr(
     if (existing !== undefined) return existing;
     const decoded = dataUrlToBinary(dataUrl);
     if (!decoded) return undefined;
-    const byteOffset = pushChunk(decoded.bytes);
+    const relOffset = pushToLane('assets', decoded.bytes);
     const idx = assets.length;
-    assets.push({
+    const desc: TlndrAssetDesc = {
       mime: decoded.mime,
-      byteOffset,
+      byteOffset: relOffset,
       byteLength: decoded.bytes.byteLength,
-    });
+    };
+    assets.push(desc);
+    laneFixups.push({ lane: 'assets', apply: (base) => { desc.byteOffset = base + relOffset; } });
     assetUrlToIdx.set(dataUrl, idx);
     return idx;
   };
@@ -1022,14 +1273,20 @@ export async function encodeTlndr(
     const vertCount = Math.floor(geo.positions.length / 3);
     let posOffset = 0;
     let posQuant: { min: Vec3; scale: Vec3; bits?: 8 | 10 | 12 | 16 } | undefined;
+    let posEnc: 'delta16-soa' | undefined;
 
     if (useQuantPos && vertCount >= 3) {
       let minX = Infinity, minY = Infinity, minZ = Infinity;
       let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+      let allFinite = true;
       for (let i = 0; i < vertCount; i++) {
-        const x = Number.isFinite(geo.positions[i * 3]) ? geo.positions[i * 3] : 0;
-        const y = Number.isFinite(geo.positions[i * 3 + 1]) ? geo.positions[i * 3 + 1] : 0;
-        const z = Number.isFinite(geo.positions[i * 3 + 2]) ? geo.positions[i * 3 + 2] : 0;
+        const x = geo.positions[i * 3];
+        const y = geo.positions[i * 3 + 1];
+        const z = geo.positions[i * 3 + 2];
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+          allFinite = false;
+          break;
+        }
         if (x < minX) minX = x;
         if (y < minY) minY = y;
         if (z < minZ) minZ = z;
@@ -1040,50 +1297,91 @@ export async function encodeTlndr(
       const sx = Math.max(maxX - minX, 1e-6);
       const sy = Math.max(maxY - minY, 1e-6);
       const sz = Math.max(maxZ - minZ, 1e-6);
-      if (quantBits === 8) {
+      const diag = Math.hypot(sx, sy, sz);
+      // Guardrail threshold: strict for default Q16, relaxed only when user opts into lossy Q12/Q10/Q8
+      const maxAllowedPosErr =
+        quantBits === 16 ? Math.max(1e-4, diag * 1e-4) : Math.max(1e-2, diag / quantMax);
+
+      if (!allFinite || !Number.isFinite(diag)) {
+        guardrails.positionsToFloat32 += 1;
+        recordFallbackReason('pos_nonfinite_float32_fallback');
+      } else if (quantBits === 8) {
         const q8 = new Uint8Array(vertCount * 3);
+        const rawQ = new Uint8Array(vertCount * 3);
+        let maxErr = 0;
         for (let axis = 0; axis < 3; axis++) {
           const minA = axis === 0 ? minX : axis === 1 ? minY : minZ;
           const sA = axis === 0 ? sx : axis === 1 ? sy : sz;
           let prev = 0;
           for (let i = 0; i < vertCount; i++) {
-            const v = Number.isFinite(geo.positions[i * 3 + axis]) ? geo.positions[i * 3 + axis] : 0;
+            const v = geo.positions[i * 3 + axis];
             const q = Math.max(0, Math.min(255, Math.round(((v - minA) / sA) * 255)));
+            rawQ[axis * vertCount + i] = q;
             q8[axis * vertCount + i] = (q - prev) & 0xff;
             prev = q;
+            const rec = minA + (q / 255) * sA;
+            const err = Math.abs(rec - v);
+            if (err > maxErr) maxErr = err;
           }
         }
-        posOffset = pushChunk(q8);
+        if (maxErr <= maxAllowedPosErr) {
+          posOffset = pushToLane('pos', q8);
+          posQuant = { min: [minX, minY, minZ], scale: [sx, sy, sz], bits: 8 };
+          quantizedGeometries += 1;
+        } else {
+          guardrails.positionsToFloat32 += 1;
+          recordFallbackReason('pos_error_exceeded_float32_fallback');
+        }
       } else {
         const qPos = new Uint16Array(vertCount * 3);
         for (let i = 0; i < vertCount; i++) {
-          const x = Number.isFinite(geo.positions[i * 3]) ? geo.positions[i * 3] : 0;
-          const y = Number.isFinite(geo.positions[i * 3 + 1]) ? geo.positions[i * 3 + 1] : 0;
-          const z = Number.isFinite(geo.positions[i * 3 + 2]) ? geo.positions[i * 3 + 2] : 0;
+          const x = geo.positions[i * 3];
+          const y = geo.positions[i * 3 + 1];
+          const z = geo.positions[i * 3 + 2];
           qPos[i * 3] = Math.max(0, Math.min(quantMax, Math.round(((x - minX) / sx) * quantMax)));
           qPos[i * 3 + 1] = Math.max(0, Math.min(quantMax, Math.round(((y - minY) / sy) * quantMax)));
           qPos[i * 3 + 2] = Math.max(0, Math.min(quantMax, Math.round(((z - minZ) / sz) * quantMax)));
         }
-        if (level === 'super') {
-          const deltaBytes = encodeDelta16SoA(qPos, vertCount);
-          posOffset = pushChunk(deltaBytes);
+        // Round-trip guardrail verification (catches overflow or extreme bbox precision loss)
+        const encoded = level === 'super' ? encodeDelta16SoA(qPos, vertCount) : null;
+        const verifiedQ = encoded ? decodeDelta16SoA(encoded, vertCount) : qPos;
+        let maxErr = 0;
+        let mismatch = false;
+        for (let i = 0; i < vertCount * 3; i++) {
+          if (verifiedQ[i] !== qPos[i]) {
+            mismatch = true;
+            break;
+          }
+          const axis = i % 3;
+          const minA = axis === 0 ? minX : axis === 1 ? minY : minZ;
+          const sA = axis === 0 ? sx : axis === 1 ? sy : sz;
+          const rec = minA + (verifiedQ[i] / quantMax) * sA;
+          const err = Math.abs(rec - geo.positions[i]);
+          if (err > maxErr) maxErr = err;
+        }
+        if (!mismatch && maxErr <= maxAllowedPosErr) {
+          posOffset = pushToLane('pos', encoded ?? new Uint8Array(qPos.buffer));
+          posQuant = {
+            min: [minX, minY, minZ],
+            scale: [sx, sy, sz],
+            ...(quantBits !== 16 ? { bits: quantBits } : {}),
+          };
+          if (encoded) posEnc = 'delta16-soa';
+          quantizedGeometries += 1;
         } else {
-          posOffset = pushChunk(new Uint8Array(qPos.buffer));
+          guardrails.positionsToFloat32 += 1;
+          recordFallbackReason(mismatch ? 'delta16_roundtrip_mismatch_float32_fallback' : 'pos_error_exceeded_float32_fallback');
         }
       }
-      posQuant = {
-        min: [minX, minY, minZ],
-        scale: [sx, sy, sz],
-        ...(quantBits !== 16 ? { bits: quantBits } : {}),
-      };
-      quantizedGeometries += 1;
-    } else {
+    }
+
+    if (!posQuant) {
       const fPos = new Float32Array(vertCount * 3);
       for (let i = 0; i < vertCount * 3; i++) {
         const v = geo.positions[i];
         fPos[i] = Number.isFinite(v) ? v : 0;
       }
-      posOffset = pushChunk(new Uint8Array(fPos.buffer));
+      posOffset = pushToLane('pos', new Uint8Array(fPos.buffer));
     }
 
     let normOffset = -1;
@@ -1095,7 +1393,7 @@ export async function encodeTlndr(
           const v = geo.normals[i];
           fNorm[i] = Number.isFinite(v) ? v : 0;
         }
-        normOffset = pushChunk(new Uint8Array(fNorm.buffer));
+        normOffset = pushToLane('norm', new Uint8Array(fNorm.buffer));
         normEnc = 'f32';
       } else {
         const iNorm = new Int8Array(vertCount * 3);
@@ -1103,7 +1401,21 @@ export async function encodeTlndr(
           const v = geo.normals[i];
           iNorm[i] = Math.max(-127, Math.min(127, Math.round((Number.isFinite(v) ? v : 0) * 127)));
         }
-        normOffset = pushChunk(new Uint8Array(iNorm.buffer));
+        // Guardrail: verify Int8 normal angle error stays within 2.5 degrees
+        const maxAngleDeg = verifyNormalQuantMaxAngleDeg(geo.normals, iNorm);
+        if (maxAngleDeg <= 2.5) {
+          normOffset = pushToLane('norm', new Uint8Array(iNorm.buffer));
+        } else {
+          const fNorm = new Float32Array(vertCount * 3);
+          for (let i = 0; i < vertCount * 3; i++) {
+            const v = geo.normals[i];
+            fNorm[i] = Number.isFinite(v) ? v : 0;
+          }
+          normOffset = pushToLane('norm', new Uint8Array(fNorm.buffer));
+          normEnc = 'f32';
+          guardrails.normalsToFloat32 += 1;
+          recordFallbackReason('normal_angle_exceeded_float32_fallback');
+        }
       }
     }
 
@@ -1114,7 +1426,7 @@ export async function encodeTlndr(
         const v = geo.uvs[i];
         fUv[i] = Number.isFinite(v) ? v : 0;
       }
-      uvOffset = pushChunk(new Uint8Array(fUv.buffer));
+      uvOffset = pushToLane('uv', new Uint8Array(fUv.buffer));
     }
 
     let colOffset = -1;
@@ -1130,47 +1442,88 @@ export async function encodeTlndr(
       if (level === 'super') {
         const pal = encodeColorPalette(uCol, vertCount);
         if (pal) {
-          colOffset = pushChunk(pal.bytes);
-          colEnc = 'palette';
-          colPaletteCount = pal.paletteCount;
+          // Guardrail: verify exact palette round-trip matches every RGB byte
+          const check = decodeColorPalette(pal.bytes, vertCount, pal.paletteCount);
+          let ok = check.length === uCol.length;
+          if (ok) {
+            for (let i = 0; i < uCol.length; i++) {
+              if (check[i] !== uCol[i]) {
+                ok = false;
+                break;
+              }
+            }
+          }
+          if (ok) {
+            colOffset = pushToLane('col', pal.bytes);
+            colEnc = 'palette';
+            colPaletteCount = pal.paletteCount;
+          } else {
+            colOffset = pushToLane('col', uCol);
+            guardrails.colorsToRawRgb += 1;
+            recordFallbackReason('color_palette_roundtrip_raw_fallback');
+          }
         } else {
-          colOffset = pushChunk(uCol);
+          colOffset = pushToLane('col', uCol);
+          guardrails.colorsToRawRgb += 1;
+          recordFallbackReason('color_palette_gt256_or_larger_raw_fallback');
         }
       } else {
-        colOffset = pushChunk(uCol);
+        colOffset = pushToLane('col', uCol);
       }
     }
 
     let idxOffset = -1;
     let idxType: 0 | 1 | 2 = 0;
     let idxCount = 0;
+    let idxByteLength: number | undefined;
     let idxEnc: 'delta-varint' | undefined;
     if (geo.indices && geo.indices.length >= 3) {
       idxCount = geo.indices.length;
       if (level === 'super') {
         const varBytes = encodeIndexDeltaVarint(geo.indices);
-        idxType = vertCount > 65535 ? 2 : 1;
-        idxOffset = pushChunk(varBytes);
-        idxEnc = 'delta-varint';
-      } else if (vertCount > 65535) {
-        idxType = 2;
-        const arr = new Uint32Array(idxCount);
-        for (let i = 0; i < idxCount; i++) arr[i] = geo.indices[i] >>> 0;
-        idxOffset = pushChunk(new Uint8Array(arr.buffer));
-      } else {
-        idxType = 1;
-        const arr = new Uint16Array(idxCount);
-        for (let i = 0; i < idxCount; i++) arr[i] = geo.indices[i] & 0xffff;
-        idxOffset = pushChunk(new Uint8Array(arr.buffer));
+        const decodedCheck = decodeIndexDeltaVarint(varBytes, idxCount);
+        let ok = decodedCheck.length === idxCount;
+        if (ok) {
+          for (let i = 0; i < idxCount; i++) {
+            if (decodedCheck[i] !== (geo.indices[i] >>> 0)) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        if (ok) {
+          idxType = vertCount > 65535 ? 2 : 1;
+          idxOffset = pushToLane('idx', varBytes);
+          idxByteLength = varBytes.byteLength;
+          idxEnc = 'delta-varint';
+        } else {
+          guardrails.indicesToRaw += 1;
+          recordFallbackReason('index_varint_mismatch_raw_fallback');
+        }
+      }
+      if (idxOffset < 0) {
+        if (vertCount > 65535) {
+          idxType = 2;
+          const arr = new Uint32Array(idxCount);
+          for (let i = 0; i < idxCount; i++) arr[i] = geo.indices[i] >>> 0;
+          idxOffset = pushToLane('idx', new Uint8Array(arr.buffer));
+          idxByteLength = arr.byteLength;
+        } else {
+          idxType = 1;
+          const arr = new Uint16Array(idxCount);
+          for (let i = 0; i < idxCount; i++) arr[i] = geo.indices[i] & 0xffff;
+          idxOffset = pushToLane('idx', new Uint8Array(arr.buffer));
+          idxByteLength = arr.byteLength;
+        }
       }
     }
 
     const idx = geometries.length;
-    geometries.push({
+    const desc: TlndrGeometryDesc = {
       vertCount,
       posOffset,
       ...(posQuant ? { posQuant } : {}),
-      ...(posQuant && level === 'super' ? { posEnc: 'delta16-soa' as const } : {}),
+      ...(posEnc ? { posEnc } : {}),
       normOffset,
       ...(normEnc ? { normEnc } : {}),
       ...(dropNormals ? { recomputeNormals: true } : {}),
@@ -1180,8 +1533,28 @@ export async function encodeTlndr(
       idxOffset,
       idxType,
       idxCount,
+      ...(idxByteLength !== undefined ? { idxByteLength } : {}),
       ...(idxEnc ? { idxEnc } : {}),
-    });
+    };
+    const relPos = desc.posOffset;
+    laneFixups.push({ lane: 'pos', apply: (base) => { desc.posOffset = base + relPos; } });
+    if (desc.normOffset >= 0) {
+      const rel = desc.normOffset;
+      laneFixups.push({ lane: 'norm', apply: (base) => { desc.normOffset = base + rel; } });
+    }
+    if (desc.uvOffset >= 0) {
+      const rel = desc.uvOffset;
+      laneFixups.push({ lane: 'uv', apply: (base) => { desc.uvOffset = base + rel; } });
+    }
+    if (desc.colOffset >= 0) {
+      const rel = desc.colOffset;
+      laneFixups.push({ lane: 'col', apply: (base) => { desc.colOffset = base + rel; } });
+    }
+    if (desc.idxOffset >= 0) {
+      const rel = desc.idxOffset;
+      laneFixups.push({ lane: 'idx', apply: (base) => { desc.idxOffset = base + rel; } });
+    }
+    geometries.push(desc);
     if (bucket) bucket.push({ idx, geo });
     else geoHashBuckets.set(h, [{ idx, geo }]);
     return idx;
@@ -1197,10 +1570,12 @@ export async function encodeTlndr(
 
   // Objects
   let parametricRestored = 0;
+  let staticTracksPruned = 0;
+  let redundantKeyframesPruned = 0;
   const matKeyToIdx = new Map<string, number>();
   const materialsTable: TlndrMaterialEntry[] = [];
   const registerMaterial = (mat: TlndrMaterialEntry): number => {
-    const key = JSON.stringify(mat);
+    const key = canonicalStableJson(mat);
     const existing = matKeyToIdx.get(key);
     if (existing !== undefined) return existing;
     const idx = materialsTable.length;
@@ -1237,7 +1612,7 @@ export async function encodeTlndr(
         ...(effectiveGeo.indices ? { indices: effectiveGeo.indices } : {}),
       };
     }
-    if (level === 'super' && obj.kind === 'imported' && effectiveGeo) {
+    if (level === 'super' && obj.kind === 'imported' && effectiveGeo && !hasTexture) {
       const decomp = extractAxisAlignedBoxesFromGeo(effectiveGeo);
       if (decomp && decomp.boxes.length > 0) {
         boxParts = decomp.boxes;
@@ -1256,26 +1631,45 @@ export async function encodeTlndr(
 
     if (level === 'super') {
       const matIndex = registerMaterial(matEntry);
-      const baseKfs = pruneRedundantKeyframes(keyframes ?? []);
+      const origKfs = keyframes ?? [];
+      let baseKfs = pruneRedundantKeyframes(origKfs);
+      redundantKeyframesPruned += Math.max(0, origKfs.length - baseKfs.length);
+      if (isTrackStaticAtBase(baseKfs, obj)) {
+        staticTracksPruned += 1;
+        baseKfs = [];
+      }
       const prunedKfs = ultraThin
         ? thinKeyframesForBlackHole(baseKfs, 4)
         : blackHole
         ? thinKeyframesForBlackHole(baseKfs, 2)
         : baseKfs;
-      const kfBin = encodeKeyframesBinary(prunedKfs, useHalfFloatKf);
+
+      const wantsF16 = useHalfFloatKf && !hasHalfFloatOverflow(prunedKfs);
+      if (useHalfFloatKf && !wantsF16 && prunedKfs.length > 0) {
+        guardrails.keyframesToFloat32 += 1;
+        recordFallbackReason('kf_f16_overflow_float32_fallback');
+      }
+
+      const kfBin = encodeKeyframesBinary(prunedKfs, wantsF16);
       if (kfBin) {
-        const kfOffset = pushChunk(kfBin);
-        return {
+        const relKfOffset = pushToLane('kf', kfBin);
+        const manifestObj: TlndrObjectManifest = {
           ...objRest,
           keyframes: [],
-          kfOffset,
+          kfOffset: relKfOffset,
           kfCount: prunedKfs.length,
           kfByteLength: kfBin.byteLength,
-          ...(useHalfFloatKf ? { kfEnc: 'f16' as const } : {}),
+          ...(wantsF16 ? { kfEnc: 'f16' as const } : {}),
           ...(geoIndex !== undefined ? { geoIndex } : {}),
           ...(boxParts && boxParts.length > 0 ? { boxParts } : {}),
           matIndex,
         };
+        laneFixups.push({ lane: 'kf', apply: (base) => { manifestObj.kfOffset = base + relKfOffset; } });
+        return manifestObj;
+      }
+      if (prunedKfs.length > 0) {
+        guardrails.keyframesToJson += 1;
+        recordFallbackReason('kf_custom_bezier_json_fallback');
       }
       return {
         ...objRest,
@@ -1283,6 +1677,42 @@ export async function encodeTlndr(
         ...(geoIndex !== undefined ? { geoIndex } : {}),
         ...(boxParts && boxParts.length > 0 ? { boxParts } : {}),
         matIndex,
+      };
+    }
+
+    if (level !== 'lossless' && (useHalfFloatKf || blackHole || ultraThin)) {
+      const origKfs = keyframes ?? [];
+      const prunedKfs = ultraThin
+        ? thinKeyframesForBlackHole(origKfs, 4)
+        : blackHole
+        ? thinKeyframesForBlackHole(origKfs, 2)
+        : origKfs;
+      const wantsF16 = useHalfFloatKf && !hasHalfFloatOverflow(prunedKfs);
+      if (useHalfFloatKf && !wantsF16 && prunedKfs.length > 0) {
+        guardrails.keyframesToFloat32 += 1;
+        recordFallbackReason('kf_f16_overflow_float32_fallback');
+      }
+      const kfBin = encodeKeyframesBinary(prunedKfs, wantsF16);
+      if (kfBin) {
+        const relKfOffset = pushToLane('kf', kfBin);
+        const manifestObj: TlndrObjectManifest = {
+          ...objRest,
+          keyframes: [],
+          kfOffset: relKfOffset,
+          kfCount: prunedKfs.length,
+          kfByteLength: kfBin.byteLength,
+          ...(wantsF16 ? { kfEnc: 'f16' as const } : {}),
+          ...(geoIndex !== undefined ? { geoIndex } : {}),
+          material: matEntry,
+        };
+        laneFixups.push({ lane: 'kf', apply: (base) => { manifestObj.kfOffset = base + relKfOffset; } });
+        return manifestObj;
+      }
+      return {
+        ...objRest,
+        keyframes: prunedKfs,
+        ...(geoIndex !== undefined ? { geoIndex } : {}),
+        material: matEntry,
       };
     }
 
@@ -1310,13 +1740,43 @@ export async function encodeTlndr(
   let sourceScriptAssetIndex: number | undefined;
   if (level === 'super' && typeof doc.sourceScript === 'string' && doc.sourceScript.length > 0) {
     const scriptBytes = new TextEncoder().encode(doc.sourceScript);
-    const byteOffset = pushChunk(scriptBytes);
+    const relOffset = pushToLane('assets', scriptBytes);
     sourceScriptAssetIndex = assets.length;
-    assets.push({
+    const desc: TlndrAssetDesc = {
       mime: 'text/javascript;charset=utf-8',
-      byteOffset,
+      byteOffset: relOffset,
       byteLength: scriptBytes.byteLength,
-    });
+    };
+    assets.push(desc);
+    laneFixups.push({ lane: 'assets', apply: (base) => { desc.byteOffset = base + relOffset; } });
+  }
+
+  // Assemble contiguous binary pool grouped by stream lane & patch descriptors
+  const laneBases: Record<LaneId, number> = {
+    pos: 0,
+    norm: 0,
+    uv: 0,
+    col: 0,
+    idx: 0,
+    kf: 0,
+    assets: 0,
+  };
+  let binUncompressedBytes = 0;
+  for (const laneId of LANE_ORDER) {
+    const alignedBase = align4(binUncompressedBytes);
+    laneBases[laneId] = alignedBase;
+    binUncompressedBytes = alignedBase + lanes[laneId].cursor;
+  }
+  for (const fix of laneFixups) {
+    fix.apply(laneBases[fix.lane]);
+  }
+  const binaryPool = new Uint8Array(binUncompressedBytes);
+  for (const laneId of LANE_ORDER) {
+    let writePos = laneBases[laneId];
+    for (const chunk of lanes[laneId].chunks) {
+      binaryPool.set(chunk, writePos);
+      writePos += chunk.byteLength;
+    }
   }
 
   const manifest: TlndrManifest = {
@@ -1345,58 +1805,56 @@ export async function encodeTlndr(
   };
 
   const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
-  const binStart = align4(4 + manifestBytes.byteLength);
-  const uncompressedLen = binStart + binCursor;
-  const payload = new Uint8Array(uncompressedLen);
-  const payloadView = new DataView(payload.buffer);
-  payloadView.setUint32(0, manifestBytes.byteLength, true);
-  payload.set(manifestBytes, 4);
+  const isSuper = level === 'super';
+  // Compress Manifest JSON and Binary Pool SEPARATELY so their dictionaries never pollute each other
+  const manifestComp = await compressBlock(manifestBytes, entropyCodec, isSuper);
+  const binComp = await compressBlock(binaryPool, entropyCodec, isSuper);
 
-  let writePos = binStart;
-  for (const chunk of binaryChunks) {
-    payload.set(chunk, writePos);
-    writePos += chunk.byteLength;
-  }
-
-  let compFlag = 0;
-  let bodyBytes: Uint8Array;
-  const brotliBytes = level === 'super' ? await compressBrotliViaTauri(payload) : null;
-  if (brotliBytes) {
-    compFlag = 2;
-    bodyBytes = brotliBytes;
-  } else {
-    const def = await compressDeflateRaw(payload);
-    compFlag = def.compressed ? 1 : 0;
-    bodyBytes = def.bytes;
-  }
-  const out = new Uint8Array(12 + bodyBytes.byteLength);
+  const out = new Uint8Array(
+    TLNDR_V2_HEADER_BYTES + manifestComp.bytes.byteLength + binComp.bytes.byteLength
+  );
   const headerView = new DataView(out.buffer);
   headerView.setUint32(0, TLNDR_MAGIC, true);
   headerView.setUint16(4, TLNDR_VERSION, true);
-  headerView.setUint16(6, compFlag, true);
-  headerView.setUint32(8, uncompressedLen, true);
-  out.set(bodyBytes, 12);
+  headerView.setUint8(6, manifestComp.flag);
+  headerView.setUint8(7, binComp.flag);
+  headerView.setUint32(8, manifestBytes.byteLength, true);
+  headerView.setUint32(12, manifestComp.bytes.byteLength, true);
+  headerView.setUint32(16, binaryPool.byteLength, true);
+  headerView.setUint32(20, binComp.bytes.byteLength, true);
+  out.set(manifestComp.bytes, TLNDR_V2_HEADER_BYTES);
+  out.set(binComp.bytes, TLNDR_V2_HEADER_BYTES + manifestComp.bytes.byteLength);
 
   return {
     buffer: out.buffer,
     stats: {
       compressedBytes: out.byteLength,
-      uncompressedBytes: uncompressedLen,
+      uncompressedBytes: manifestBytes.byteLength + binaryPool.byteLength,
       uniqueGeometries: geometries.length,
       dedupedGeometries: Math.max(0, totalCustomGeos - geometries.length),
       uniqueAssets: assets.length,
       optimizationLevel: level,
+      formatVersion: TLNDR_VERSION,
+      manifestCompFlag: manifestComp.flag,
+      binCompFlag: binComp.flag,
+      manifestUncompressedBytes: manifestBytes.byteLength,
+      manifestCompressedBytes: manifestComp.bytes.byteLength,
+      binUncompressedBytes: binaryPool.byteLength,
+      binCompressedBytes: binComp.bytes.byteLength,
       parametricRestored,
       weldedMeshes,
       quantizedGeometries,
+      staticTracksPruned,
+      redundantKeyframesPruned,
+      lossyOptionsActive,
+      guardrailFallbacks: guardrails,
     },
   };
 }
 
 /**
- * Decodes a `.tlndr` binary ArrayBuffer back into a complete, editable SceneDocument
- * with full Skybox / Custom Skybox, vertex colors, modifiers, groups, lights, keyframes,
- * and optional camera snapshot.
+ * Decodes a `.tlndr` binary ArrayBuffer (v1 combined or v2 separate-block container)
+ * back into a complete, editable SceneDocument with full backward compatibility.
  */
 export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResult> {
   if (buffer.byteLength < 12) {
@@ -1408,45 +1866,81 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
     throw new Error('TLNDR_INVALID_MAGIC');
   }
   const version = headerView.getUint16(4, true);
-  if (version !== TLNDR_VERSION) {
+  if (version !== TLNDR_VERSION_V1 && version !== TLNDR_VERSION) {
     throw new Error(`TLNDR_UNSUPPORTED_VERSION:${version}`);
   }
-  const compFlag = headerView.getUint16(6, true);
-  const expectedUncompressed = headerView.getUint32(8, true);
-  if (expectedUncompressed < 8 || expectedUncompressed > MAX_TLNDR_UNCOMPRESSED_BYTES) {
-    throw new Error('TLNDR_PAYLOAD_SIZE_INVALID');
+
+  let manifestJson: string;
+  let binaryPool: Uint8Array;
+  let totalUncompressedBytes: number;
+  let manifestCompFlag: TlndrCompFlag;
+  let binCompFlag: TlndrCompFlag;
+
+  if (version === TLNDR_VERSION) {
+    if (buffer.byteLength < TLNDR_V2_HEADER_BYTES) {
+      throw new Error('TLNDR_INVALID_HEADER');
+    }
+    manifestCompFlag = headerView.getUint8(6) as TlndrCompFlag;
+    binCompFlag = headerView.getUint8(7) as TlndrCompFlag;
+    const manifestUncompLen = headerView.getUint32(8, true);
+    const manifestCompLen = headerView.getUint32(12, true);
+    const binUncompLen = headerView.getUint32(16, true);
+    const binCompLen = headerView.getUint32(20, true);
+
+    if (
+      manifestUncompLen < 2 ||
+      manifestUncompLen + binUncompLen > MAX_TLNDR_UNCOMPRESSED_BYTES ||
+      TLNDR_V2_HEADER_BYTES + manifestCompLen + binCompLen > buffer.byteLength
+    ) {
+      throw new Error('TLNDR_PAYLOAD_SIZE_INVALID');
+    }
+
+    const mRaw = new Uint8Array(buffer, TLNDR_V2_HEADER_BYTES, manifestCompLen);
+    const bRaw = new Uint8Array(buffer, TLNDR_V2_HEADER_BYTES + manifestCompLen, binCompLen);
+    const mBytes = await decompressBlock(mRaw, manifestCompFlag);
+    const bBytes = binUncompLen > 0 ? await decompressBlock(bRaw, binCompFlag) : new Uint8Array(0);
+    if (mBytes.byteLength !== manifestUncompLen || bBytes.byteLength !== binUncompLen) {
+      throw new Error('TLNDR_CORRUPT_PAYLOAD');
+    }
+    manifestJson = new TextDecoder().decode(mBytes);
+    binaryPool = bBytes;
+    totalUncompressedBytes = mBytes.byteLength + bBytes.byteLength;
+  } else {
+    // 100% backward compatible v1 single-stream container
+    const compFlag = headerView.getUint16(6, true) as TlndrCompFlag;
+    manifestCompFlag = compFlag;
+    binCompFlag = compFlag;
+    const expectedUncompressed = headerView.getUint32(8, true);
+    if (expectedUncompressed < 8 || expectedUncompressed > MAX_TLNDR_UNCOMPRESSED_BYTES) {
+      throw new Error('TLNDR_PAYLOAD_SIZE_INVALID');
+    }
+    const rawBody = new Uint8Array(buffer, 12);
+    const payload = await decompressBlock(rawBody, compFlag);
+    if (payload.byteLength < 8 || payload.byteLength > MAX_TLNDR_UNCOMPRESSED_BYTES) {
+      throw new Error('TLNDR_CORRUPT_PAYLOAD');
+    }
+    const pView = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    const manifestLen = pView.getUint32(0, true);
+    const binStart = align4(4 + manifestLen);
+    if (manifestLen < 2 || binStart > payload.byteLength) {
+      throw new Error('TLNDR_CORRUPT_MANIFEST');
+    }
+    manifestJson = new TextDecoder().decode(payload.subarray(4, 4 + manifestLen));
+    binaryPool = payload.subarray(binStart);
+    totalUncompressedBytes = payload.byteLength;
   }
 
-  const rawBody = new Uint8Array(buffer, 12);
-  const payload =
-    compFlag === 2
-      ? await decompressBrotliViaTauri(rawBody)
-      : compFlag === 1
-      ? await decompressDeflateRaw(rawBody)
-      : rawBody;
-  if (payload.byteLength < 8 || payload.byteLength > MAX_TLNDR_UNCOMPRESSED_BYTES) {
-    throw new Error('TLNDR_CORRUPT_PAYLOAD');
-  }
-
-  const pView = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-  const manifestLen = pView.getUint32(0, true);
-  const binStart = align4(4 + manifestLen);
-  if (manifestLen < 2 || binStart > payload.byteLength) {
-    throw new Error('TLNDR_CORRUPT_MANIFEST');
-  }
-
-  const manifestJson = new TextDecoder().decode(payload.subarray(4, 4 + manifestLen));
   const manifest = JSON.parse(manifestJson) as TlndrManifest;
   if (!manifest || manifest.format !== 'threelender-tlndr' || !Array.isArray(manifest.objects)) {
     throw new Error('TLNDR_INVALID_MANIFEST');
   }
 
-  const binLen = payload.byteLength - binStart;
+  const binLen = binaryPool.byteLength;
   const readSlice = (offset: number, byteLength: number): Uint8Array => {
     if (offset < 0 || byteLength < 0 || offset + byteLength > binLen) {
       throw new Error('TLNDR_BUFFER_OUT_OF_BOUNDS');
     }
-    return payload.subarray(binStart + offset, binStart + offset + byteLength);
+    return binaryPool.subarray(offset, offset + byteLength);
   };
 
   // Reconstruct media assets lazily (cached by index)
@@ -1545,7 +2039,10 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
     let indices: number[] | undefined;
     if (gd.idxOffset >= 0 && gd.idxCount > 0) {
       if (gd.idxEnc === 'delta-varint') {
-        const iSlice = payload.subarray(binStart + gd.idxOffset);
+        const iSlice =
+          typeof gd.idxByteLength === 'number'
+            ? readSlice(gd.idxOffset, gd.idxByteLength)
+            : binaryPool.subarray(gd.idxOffset);
         indices = decodeIndexDeltaVarint(iSlice, gd.idxCount);
       } else if (gd.idxType === 2) {
         const iSlice = readSlice(gd.idxOffset, gd.idxCount * 4);
@@ -1689,10 +2186,13 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
     camera: manifest.camera,
     stats: {
       compressedBytes: buffer.byteLength,
-      uncompressedBytes: payload.byteLength,
+      uncompressedBytes: totalUncompressedBytes,
       uniqueGeometries: manifest.geometries.length,
       uniqueAssets: manifest.assets.length,
       optimizationLevel: manifest.optLevel,
+      formatVersion: version,
+      manifestCompFlag,
+      binCompFlag,
     },
   };
 }

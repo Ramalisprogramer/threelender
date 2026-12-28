@@ -47,6 +47,13 @@ export interface FeatureStrings {
   tlndrVertexColors: string;
   tlndrObjectsUnit: string;
   tlndrEstimatedSize: string;
+  tlndrEntropyCodec: string;
+  tlndrExperimentalLossyTitle: string;
+  tlndrLossyWarning: string;
+  tlndrSafeFallbacksLabel: string;
+  tlndrEnableLossy: string;
+  tlndrLossyDisabledInLossless: string;
+  tlndrSuperLosslessTitle: string;
 }
 
 const EN_FEATURES: FeatureStrings = {
@@ -67,7 +74,7 @@ const EN_FEATURES: FeatureStrings = {
   tlndrMaximumDesc: 'Adds Uint16 position quantization for compact archives.',
   tlndrSuperLabel: 'Super',
   tlndrSuperDesc:
-    'Delta-SoA positions + varint indices + color palette + binary SoA keyframes (all scene data preserved).',
+    'Safe Q16 delta-SoA + varint indices + exact color palette + binary SoA keyframes + separate Manifest/Binary blocks.',
   tlndrExportBtn: 'Export .tlndr',
   tlndrCancelBtn: 'Cancel',
   shapesToggleOpen: 'Geometric Shapes Panel (Drag & Drop)',
@@ -92,6 +99,14 @@ const EN_FEATURES: FeatureStrings = {
   tlndrVertexColors: 'Vertex colors',
   tlndrObjectsUnit: 'objects',
   tlndrEstimatedSize: 'Estimated size',
+  tlndrEntropyCodec: 'Entropy codec',
+  tlndrExperimentalLossyTitle: 'Experimental / Lossy Options (OFF by default)',
+  tlndrLossyWarning:
+    'Lossy mode active: vertex precision, normals, colors, or keyframes may be reduced.',
+  tlndrSafeFallbacksLabel: 'Auto-safe fallbacks',
+  tlndrEnableLossy: 'Enable lossy compression',
+  tlndrLossyDisabledInLossless: 'Disabled in Lossless mode',
+  tlndrSuperLosslessTitle: 'Lossless compression (Super)',
 };
 
 const LOCALE_OVERRIDES: Partial<Record<LanguageCode, Partial<FeatureStrings>>> = {
@@ -113,7 +128,7 @@ const LOCALE_OVERRIDES: Partial<Record<LanguageCode, Partial<FeatureStrings>>> =
     tlndrMaximumDesc: 'Uint16 koordinat kvantlaşdırması ilə daha kiçik arxiv.',
     tlndrSuperLabel: 'Super',
     tlndrSuperDesc:
-      'Delta-SoA pozisiyalar + varint indekslər + rəng palitrası + binar SoA keyframe-lər (bütün səhnə məlumatları qorunur).',
+      'Təhlükəsiz Q16 delta-SoA + varint indekslər + dəqiq rəng palitrası + binar SoA keyframe-lər + ayrı Manifest/Binary blokları.',
     tlndrExportBtn: 'İxrac et (.tlndr)',
     tlndrCancelBtn: 'Ləğv et',
     shapesToggleOpen: 'Həndəsi Fiqurlar Paneli (Dart & At)',
@@ -138,6 +153,14 @@ const LOCALE_OVERRIDES: Partial<Record<LanguageCode, Partial<FeatureStrings>>> =
     tlndrVertexColors: 'Vertex rəngləri',
     tlndrObjectsUnit: 'obyekt',
     tlndrEstimatedSize: 'Təxmini ölçü',
+    tlndrEntropyCodec: 'Entropiya kodeki',
+    tlndrExperimentalLossyTitle: 'Eksperimental / İtkili Seçimlər (defolt olaraq bağlıdır)',
+    tlndrLossyWarning:
+      'İtkili rejim aktivdir: vertex dəqiqliyi, normallar, rənglər və ya keyframe-lər azala bilər.',
+    tlndrSafeFallbacksLabel: 'Avto-təhlükəsiz fallback',
+    tlndrEnableLossy: 'İtkili (lossy) sıxmanı aktivləşdir',
+    tlndrLossyDisabledInLossless: 'İtkisiz (Lossless) rejimdə bağlıdır',
+    tlndrSuperLosslessTitle: 'İtkisiz sıxma növləri (Super)',
   },
   tr: {
     recentsSection: 'Son Açılanlar',
@@ -174,6 +197,14 @@ const LOCALE_OVERRIDES: Partial<Record<LanguageCode, Partial<FeatureStrings>>> =
     tlndrVertexColors: 'Vertex renkleri',
     tlndrObjectsUnit: 'nesne',
     tlndrEstimatedSize: 'Tahmini boyut',
+    tlndrEntropyCodec: 'Entropi kodeği',
+    tlndrExperimentalLossyTitle: 'Deneysel / Kayıplı Seçenekler (varsayılan kapalı)',
+    tlndrLossyWarning:
+      'Kayıplı mod aktif: vertex hassasiyeti, normaller, renkler veya anahtar kareler azalabilir.',
+    tlndrSafeFallbacksLabel: 'Otomatik güvenli geri dönüş',
+    tlndrEnableLossy: 'Kayıplı (lossy) sıkıştırmayı etkinleştir',
+    tlndrLossyDisabledInLossless: 'Kayıpsız (Lossless) modda kapalıdır',
+    tlndrSuperLosslessTitle: 'Kayıpsız sıkıştırma türleri (Süper)',
   },
   ru: {
     recentsSection: 'Недавние',
@@ -205,6 +236,14 @@ const LOCALE_OVERRIDES: Partial<Record<LanguageCode, Partial<FeatureStrings>>> =
     tlndrUltraThin: 'Ultra-Thin — С потерями (4-бит цвет + 1/4 кадров + Q8)',
     tlndrObjectsUnit: 'объектов',
     tlndrEstimatedSize: 'Ожидаемый размер',
+    tlndrEntropyCodec: 'Энтропийный кодек',
+    tlndrExperimentalLossyTitle: 'Экспериментально / С потерями (выкл. по умолчанию)',
+    tlndrLossyWarning:
+      'Активен режим с потерями: точность вершин, нормали, цвета или кадры могут быть снижены.',
+    tlndrSafeFallbacksLabel: 'Авто-безопасный откат',
+    tlndrEnableLossy: 'Включить сжатие с потерями (lossy)',
+    tlndrLossyDisabledInLossless: 'Отключено в режиме «Без потерь»',
+    tlndrSuperLosslessTitle: 'Методы сжатия без потерь (Супер)',
   },
   de: {
     recentsSection: 'Zuletzt geöffnet',

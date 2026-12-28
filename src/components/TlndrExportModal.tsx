@@ -1,12 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Loader2, Sparkles, Upload, X } from 'lucide-react';
+import { AlertTriangle, Check, Loader2, Sparkles, Upload, X } from 'lucide-react';
 import type { SceneDocument } from '../types/studio';
 import {
   encodeTlndr,
+  hasLossyTlndrOptions,
   TLNDR_EXTENSION,
   TLNDR_OPTIMIZATION_LEVELS,
   type TlndrCameraSnapshot,
   type TlndrEncodeResult,
+  type TlndrEntropyCodec,
   type TlndrOptimizationLevel,
 } from '../engine/tlndrFormat';
 import { serializeScene } from '../engine/sceneModel';
@@ -70,7 +72,9 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
     super: { label: fs.tlndrSuperLabel, desc: fs.tlndrSuperDesc },
   };
   const [level, setLevel] = useState<TlndrOptimizationLevel>('super');
+  const [entropyCodec, setEntropyCodec] = useState<TlndrEntropyCodec>('auto');
   const [includeCamera, setIncludeCamera] = useState(true);
+  const [enableLossy, setEnableLossy] = useState(false);
   const [recomputeNormals, setRecomputeNormals] = useState(false);
   const [halfFloatKeyframes, setHalfFloatKeyframes] = useState(false);
   const [quant12Positions, setQuant12Positions] = useState(false);
@@ -81,6 +85,20 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
   const [preview, setPreview] = useState<TlndrEncodeResult | null>(null);
   const [computing, setComputing] = useState(false);
   const [jsonBytes, setJsonBytes] = useState(0);
+
+  const lossyAllowed = level !== 'lossless';
+  const effectiveLossyEnabled = lossyAllowed && enableLossy;
+  const lossyOptions = effectiveLossyEnabled
+    ? {
+        recomputeNormals,
+        halfFloatKeyframes,
+        quant12Positions,
+        quant8Positions,
+        blackHoleMode,
+        ultraThinMode,
+      }
+    : {};
+  const lossyActive = hasLossyTlndrOptions(lossyOptions);
 
   useEffect(() => {
     if (!open) return;
@@ -95,12 +113,17 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
     const timer = window.setTimeout(() => {
       void encodeTlndr(sceneDoc, includeCamera ? liveCamera : undefined, {
         optimizationLevel: level,
-        recomputeNormals,
-        halfFloatKeyframes,
-        quant12Positions,
-        quant8Positions,
-        blackHoleMode,
-        ultraThinMode,
+        entropyCodec,
+        ...(effectiveLossyEnabled
+          ? {
+              recomputeNormals,
+              halfFloatKeyframes,
+              quant12Positions,
+              quant8Positions,
+              blackHoleMode,
+              ultraThinMode,
+            }
+          : {}),
       })
         .then((res) => {
           if (!cancelled) {
@@ -119,7 +142,21 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [open, sceneDoc, liveCamera, includeCamera, level, recomputeNormals, halfFloatKeyframes, quant12Positions, quant8Positions, blackHoleMode, ultraThinMode]);
+  }, [
+    open,
+    sceneDoc,
+    liveCamera,
+    includeCamera,
+    level,
+    entropyCodec,
+    effectiveLossyEnabled,
+    recomputeNormals,
+    halfFloatKeyframes,
+    quant12Positions,
+    quant8Positions,
+    blackHoleMode,
+    ultraThinMode,
+  ]);
 
   if (!open) return null;
 
@@ -282,64 +319,140 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
               className="accent-[#e87a2e]"
             />
           </label>
+          {/* Super: Lossless compression controls only */}
           {level === 'super' && (
-            <div className="space-y-1.5 border-t border-[#262a33] pt-2">
-              <label className="flex items-center justify-between text-[11px] text-[#b5bcc8] cursor-pointer">
-                <span>{fs.tlndrDropNormals}</span>
-                <input
-                  type="checkbox"
-                  checked={recomputeNormals}
-                  onChange={(e) => setRecomputeNormals(e.target.checked)}
-                  className="accent-[#e87a2e]"
-                />
-              </label>
-              <label className="flex items-center justify-between text-[11px] text-[#b5bcc8] cursor-pointer">
-                <span>{fs.tlndrFloat16Kf}</span>
-                <input
-                  type="checkbox"
-                  checked={halfFloatKeyframes}
-                  onChange={(e) => setHalfFloatKeyframes(e.target.checked)}
-                  className="accent-[#e87a2e]"
-                />
-              </label>
-              <label className="flex items-center justify-between text-[11px] text-[#b5bcc8] cursor-pointer">
-                <span>{fs.tlndrQuant12}</span>
-                <input
-                  type="checkbox"
-                  checked={quant12Positions}
-                  onChange={(e) => setQuant12Positions(e.target.checked)}
-                  className="accent-[#e87a2e]"
-                />
-              </label>
-              <label className="flex items-center justify-between text-[11px] font-medium text-[#f59e0b] cursor-pointer pt-0.5">
-                <span>{fs.tlndrBlackHole}</span>
-                <input
-                  type="checkbox"
-                  checked={blackHoleMode}
-                  onChange={(e) => setBlackHoleMode(e.target.checked)}
-                  className="accent-[#f59e0b]"
-                />
-              </label>
-              <label className="flex items-center justify-between text-[11px] text-[#f59e0b]/90 cursor-pointer">
-                <span>{fs.tlndrQuant8}</span>
-                <input
-                  type="checkbox"
-                  checked={quant8Positions}
-                  onChange={(e) => setQuant8Positions(e.target.checked)}
-                  className="accent-[#f59e0b]"
-                />
-              </label>
-              <label className="flex items-center justify-between text-[11px] font-medium text-[#fb7185] cursor-pointer">
-                <span>{fs.tlndrUltraThin}</span>
-                <input
-                  type="checkbox"
-                  checked={ultraThinMode}
-                  onChange={(e) => setUltraThinMode(e.target.checked)}
-                  className="accent-[#fb7185]"
-                />
-              </label>
+            <div className="space-y-2 border-t border-[#262a33] pt-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-[#8ee3b0]">
+                  {fs.tlndrSuperLosslessTitle}
+                </span>
+                <div className="flex items-center gap-1 rounded border border-[#2c3039] bg-[#121418] p-0.5">
+                  {([
+                    { id: 'auto', label: 'Brotli-11' },
+                    { id: 'lzma2', label: 'LZMA2' },
+                    { id: 'deflate', label: 'DEFLATE' },
+                  ] as const).map((c) => (
+                    <button
+                      key={c.id}
+                      type="button"
+                      data-testid={`tlndr-codec-${c.id}`}
+                      onClick={() => setEntropyCodec(c.id)}
+                      className={`rounded px-2 py-0.5 text-[10px] font-mono cursor-pointer transition-colors ${
+                        entropyCodec === c.id
+                          ? 'bg-[#e87a2e] text-[#111215] font-semibold'
+                          : 'text-[#9aa0ab] hover:bg-[#232730] hover:text-[#eceef2]'
+                      }`}
+                    >
+                      {c.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Guardrail fallback indicator */}
+              {preview && preview.stats.guardrailFallbacks.reasons.length > 0 && (
+                <div className="rounded border border-[#3a414e] bg-[#141820] px-2.5 py-1.5 text-[10px] text-[#93c5fd]">
+                  {fs.tlndrSafeFallbacksLabel}: {preview.stats.guardrailFallbacks.reasons.length}
+                </div>
+              )}
             </div>
           )}
+
+          {/* Standalone Lossy Compression feature (separate checkbox) */}
+          <div
+            className={`space-y-2 rounded-md border p-2.5 ${
+              lossyActive
+                ? 'border-[#f59e0b]/60 bg-[#f59e0b]/10'
+                : 'border-[#2c3039] bg-[#13161b]'
+            } ${!lossyAllowed ? 'opacity-60' : ''}`}
+          >
+            <label
+              className={`flex items-center justify-between gap-2 text-[11px] font-semibold ${
+                lossyAllowed ? 'text-[#fbbf24] cursor-pointer' : 'text-[#8b929e] cursor-not-allowed'
+              }`}
+            >
+              <span className="flex items-center gap-1.5">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>{fs.tlndrEnableLossy}</span>
+              </span>
+              <input
+                type="checkbox"
+                data-testid="tlndr-enable-lossy-checkbox"
+                disabled={!lossyAllowed}
+                checked={effectiveLossyEnabled}
+                onChange={(e) => setEnableLossy(e.target.checked)}
+                className="accent-[#f59e0b]"
+              />
+            </label>
+
+            {!lossyAllowed && (
+              <p className="text-[10px] text-[#8b929e]">{fs.tlndrLossyDisabledInLossless}</p>
+            )}
+
+            {effectiveLossyEnabled && (
+              <div className="space-y-1.5 border-t border-[#2c3039] pt-2">
+                {lossyActive && (
+                  <p className="text-[10px] leading-snug text-[#fcd34d]">
+                    {fs.tlndrLossyWarning}
+                  </p>
+                )}
+                <label className="flex items-center justify-between text-[11px] text-[#b5bcc8] cursor-pointer">
+                  <span>{fs.tlndrDropNormals}</span>
+                  <input
+                    type="checkbox"
+                    checked={recomputeNormals}
+                    onChange={(e) => setRecomputeNormals(e.target.checked)}
+                    className="accent-[#f59e0b]"
+                  />
+                </label>
+                <label className="flex items-center justify-between text-[11px] text-[#b5bcc8] cursor-pointer">
+                  <span>{fs.tlndrFloat16Kf}</span>
+                  <input
+                    type="checkbox"
+                    checked={halfFloatKeyframes}
+                    onChange={(e) => setHalfFloatKeyframes(e.target.checked)}
+                    className="accent-[#f59e0b]"
+                  />
+                </label>
+                <label className="flex items-center justify-between text-[11px] text-[#b5bcc8] cursor-pointer">
+                  <span>{fs.tlndrQuant12}</span>
+                  <input
+                    type="checkbox"
+                    checked={quant12Positions}
+                    onChange={(e) => setQuant12Positions(e.target.checked)}
+                    className="accent-[#f59e0b]"
+                  />
+                </label>
+                <label className="flex items-center justify-between text-[11px] font-medium text-[#f59e0b] cursor-pointer pt-0.5">
+                  <span>{fs.tlndrBlackHole}</span>
+                  <input
+                    type="checkbox"
+                    checked={blackHoleMode}
+                    onChange={(e) => setBlackHoleMode(e.target.checked)}
+                    className="accent-[#f59e0b]"
+                  />
+                </label>
+                <label className="flex items-center justify-between text-[11px] text-[#f59e0b]/90 cursor-pointer">
+                  <span>{fs.tlndrQuant8}</span>
+                  <input
+                    type="checkbox"
+                    checked={quant8Positions}
+                    onChange={(e) => setQuant8Positions(e.target.checked)}
+                    className="accent-[#f59e0b]"
+                  />
+                </label>
+                <label className="flex items-center justify-between text-[11px] font-medium text-[#fb7185] cursor-pointer">
+                  <span>{fs.tlndrUltraThin}</span>
+                  <input
+                    type="checkbox"
+                    checked={ultraThinMode}
+                    onChange={(e) => setUltraThinMode(e.target.checked)}
+                    className="accent-[#fb7185]"
+                  />
+                </label>
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="flex items-center justify-end gap-2 border-t border-[#2e323b] bg-[#16181c] px-4 py-2.5">
