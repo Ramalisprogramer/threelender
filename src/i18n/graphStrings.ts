@@ -12,6 +12,10 @@ export interface GraphStrings {
   motionPreview: string;
   prevKf: string;
   nextKf: string;
+  updateKeyframeBtn: string;
+  toastKeyframeUpdated: string;
+  toastKeyframeMoved: string;
+  dragKeyframeHint: string;
   toastEasingAppliedAll: string;
   groups: {
     basic: string;
@@ -35,6 +39,10 @@ const EN: GraphStrings = {
   motionPreview: 'Preview',
   prevKf: 'Previous keyframe',
   nextKf: 'Next keyframe',
+  updateKeyframeBtn: 'Update Keyframe',
+  toastKeyframeUpdated: 'Keyframe updated at frame',
+  toastKeyframeMoved: 'Keyframe moved to frame',
+  dragKeyframeHint: 'Click to jump · Drag to move',
   toastEasingAppliedAll: 'Applied easing to all keyframes',
   groups: {
     basic: 'Basic',
@@ -77,6 +85,10 @@ const AZ: GraphStrings = {
   motionPreview: 'Önizləmə',
   prevKf: 'Əvvəlki açar kadr',
   nextKf: 'Növbəti açar kadr',
+  updateKeyframeBtn: 'Yenilə',
+  toastKeyframeUpdated: 'Açar kadr yeniləndi:',
+  toastKeyframeMoved: 'Açar kadr köçürüldü:',
+  dragKeyframeHint: 'Keçmək üçün kliklə · Köçürmək üçün sürüklə',
   toastEasingAppliedAll: 'Keçid bütün açar kadrlara tətbiq edildi',
   groups: {
     basic: 'Əsas',
@@ -119,6 +131,10 @@ const TR: GraphStrings = {
   motionPreview: 'Önizleme',
   prevKf: 'Önceki anahtar kare',
   nextKf: 'Sonraki anahtar kare',
+  updateKeyframeBtn: 'Güncelle',
+  toastKeyframeUpdated: 'Anahtar kare güncellendi:',
+  toastKeyframeMoved: 'Anahtar kare taşındı:',
+  dragKeyframeHint: 'Gitmek için tıkla · Taşımak için sürükle',
   toastEasingAppliedAll: 'Geçiş tüm anahtar karelere uygulandı',
   groups: {
     basic: 'Temel',
@@ -161,6 +177,10 @@ const RU: GraphStrings = {
   motionPreview: 'Превью',
   prevKf: 'Предыдущий ключевой кадр',
   nextKf: 'Следующий ключевой кадр',
+  updateKeyframeBtn: 'Обновить',
+  toastKeyframeUpdated: 'Ключевой кадр обновлён:',
+  toastKeyframeMoved: 'Ключевой кадр перенесён на кадр',
+  dragKeyframeHint: 'Клик — перейти · Перетащите — переместить',
   toastEasingAppliedAll: 'Сглаживание применено ко всем ключам',
   groups: {
     basic: 'Базовые',

@@ -1,6 +1,8 @@
-import React, { useMemo, useRef } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  Box,
+  Camera,
   ChevronDown,
   ChevronUp,
   Diamond,
@@ -13,12 +15,16 @@ import {
 import { DEFAULT_EASING, EASING_PRESETS, getEasingBezierPreset } from '../engine/easing';
 import type {
   BezierControlPoints,
+  CameraKeyframe,
   KeyframeEasingType,
   KeyframeTrackPoint,
 } from '../types/studio';
 import { useI18n } from '../i18n';
 import { getGraphStrings } from '../i18n/graphStrings';
+import { getRenderVideoStrings } from '../i18n/renderVideoStrings';
 import { AnimationGraphPanel } from './AnimationGraphPanel';
+
+export type TimelineTrackMode = 'object' | 'camera';
 
 interface TimelineBarProps {
   frame: number;
@@ -29,14 +35,21 @@ interface TimelineBarProps {
   collapsed: boolean;
   graphOpen: boolean;
   hasSelection: boolean;
+  keyframeDirty?: boolean;
   keyframes: KeyframeTrackPoint[];
+  cameraKeyframes?: CameraKeyframe[];
+  cameraKeyframeDirty?: boolean;
+  timelineTrack?: TimelineTrackMode;
+  onChangeTrack?: (track: TimelineTrackMode) => void;
   onToggleCollapse: () => void;
   onToggleGraph: () => void;
   onSetFrame: (frame: number) => void;
   onTogglePlay: () => void;
+  onSetPlaying: (playing: boolean) => void;
   onSetEndFrame: (end: number) => void;
   onAddKeyframe: () => void;
   onRemoveKeyframe: () => void;
+  onMoveKeyframe?: (fromFrame: number, toFrame: number) => void;
   onUpdateSegmentEasing: (
     fromFrame: number,
     easing: KeyframeEasingType,
@@ -54,25 +67,48 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
   collapsed,
   graphOpen,
   hasSelection,
+  keyframeDirty = false,
   keyframes,
+  cameraKeyframes = [],
+  cameraKeyframeDirty = false,
+  timelineTrack = 'object',
+  onChangeTrack,
   onToggleCollapse,
   onToggleGraph,
   onSetFrame,
   onTogglePlay,
+  onSetPlaying,
   onSetEndFrame,
   onAddKeyframe,
   onRemoveKeyframe,
+  onMoveKeyframe,
   onUpdateSegmentEasing,
   onApplyEasingToAll,
 }) => {
   const { lang, t } = useI18n();
   const gs = getGraphStrings(lang);
+  const vs = getRenderVideoStrings(lang);
   const trackRef = useRef<HTMLDivElement | null>(null);
-  const hasKfAtCurrent = keyframes.some((k) => k.frame === Math.round(frame));
+  const isScrubbingRef = useRef<boolean>(false);
+  const resumeAfterScrubRef = useRef<boolean>(false);
+  const draggingKfRef = useRef<{
+    from: number;
+    to: number;
+    startX: number;
+    moved: boolean;
+  } | null>(null);
+  const [dragPreviewKf, setDragPreviewKf] = useState<{ from: number; to: number } | null>(null);
+
+  const isCameraTrack = timelineTrack === 'camera';
+  const activeKeyframes: Array<Pick<KeyframeTrackPoint, 'frame' | 'easing' | 'bezier'>> =
+    isCameraTrack ? cameraKeyframes : keyframes;
+  const activeDirty = isCameraTrack ? cameraKeyframeDirty : keyframeDirty;
+  const canEditTrack = isCameraTrack ? true : hasSelection;
+  const hasKfAtCurrent = activeKeyframes.some((k) => k.frame === Math.round(frame));
 
   const sortedKeyframes = useMemo(
-    () => [...keyframes].sort((a, b) => a.frame - b.frame),
-    [keyframes]
+    () => [...activeKeyframes].sort((a, b) => a.frame - b.frame),
+    [activeKeyframes]
   );
 
   // Locate active segment [k0, k1] for easing selector & track highlight
@@ -113,7 +149,7 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
       {graphOpen && (
         <AnimationGraphPanel
           frame={frame}
-          keyframes={keyframes}
+          keyframes={activeKeyframes}
           onSetFrame={onSetFrame}
           onUpdateSegmentEasing={onUpdateSegmentEasing}
           onApplyEasingToAll={onApplyEasingToAll}
@@ -167,26 +203,83 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
 
           <div className="mx-0.5 sm:mx-1 h-4 w-px bg-[#30343d] shrink-0" />
 
+          {/* Track selector: Object vs Camera */}
+          {onChangeTrack && (
+            <div className="flex items-center rounded border border-[#2d3139] bg-[#14161a] p-0.5 shrink-0">
+              <button
+                type="button"
+                aria-label={vs.trackObject}
+                title={vs.trackObject}
+                onClick={() => onChangeTrack('object')}
+                className={`flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium transition-colors cursor-pointer ${
+                  !isCameraTrack
+                    ? 'bg-[#e87a2e]/25 text-[#f4a261]'
+                    : 'text-[#7e8592] hover:text-[#d2d7e0]'
+                }`}
+              >
+                <Box className="h-3 w-3" />
+                <span className="hidden lg:inline">{vs.trackObject}</span>
+              </button>
+              <button
+                type="button"
+                aria-label={vs.trackCamera}
+                title={vs.cameraKeyframeTitle}
+                onClick={() => onChangeTrack('camera')}
+                className={`relative flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium transition-colors cursor-pointer ${
+                  isCameraTrack
+                    ? 'bg-[#56a5ff]/25 text-[#86beff]'
+                    : 'text-[#7e8592] hover:text-[#d2d7e0]'
+                }`}
+              >
+                <Camera className="h-3 w-3" />
+                <span className="hidden lg:inline">{vs.trackCamera}</span>
+                {cameraKeyframes.length > 0 && !isCameraTrack && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#56a5ff]" />
+                )}
+              </button>
+            </div>
+          )}
+
           <button
             type="button"
-            disabled={!hasSelection}
+            disabled={!canEditTrack}
             onClick={onAddKeyframe}
-            title={`${t.keyframe} (I)`}
-            className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
-              !hasSelection
+            title={
+              isCameraTrack
+                ? vs.cameraKeyframeTitle
+                : `${hasKfAtCurrent ? gs.updateKeyframeBtn : t.keyframe} (I)`
+            }
+            className={`relative flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+              !canEditTrack
                 ? 'text-[#4e5460] cursor-not-allowed'
+                : isCameraTrack
+                ? hasKfAtCurrent && activeDirty
+                  ? 'bg-[#56a5ff] text-[#111215] hover:bg-[#74b5ff] cursor-pointer'
+                  : hasKfAtCurrent
+                  ? 'bg-[#56a5ff]/25 text-[#86beff] hover:bg-[#56a5ff]/35 cursor-pointer'
+                  : 'bg-[#23262c] text-[#c9cfd9] hover:bg-[#2f343e] cursor-pointer'
+                : hasKfAtCurrent && activeDirty
+                ? 'bg-[#e87a2e] text-[#111215] hover:bg-[#f28b42] cursor-pointer'
                 : hasKfAtCurrent
                 ? 'bg-[#e87a2e]/25 text-[#f4a261] hover:bg-[#e87a2e]/35 cursor-pointer'
                 : 'bg-[#23262c] text-[#c9cfd9] hover:bg-[#2f343e] cursor-pointer'
             }`}
           >
-            <Diamond className="h-3 w-3" />
-            <span className="hidden sm:inline">{t.keyframe}</span>
+            <Diamond className={`h-3 w-3 ${hasKfAtCurrent ? 'fill-current' : ''}`} />
+            <span className="hidden sm:inline">
+              {isCameraTrack
+                ? hasKfAtCurrent
+                  ? vs.cameraUpdateBtn
+                  : vs.cameraKeyframeBtn
+                : hasKfAtCurrent
+                ? gs.updateKeyframeBtn
+                : t.keyframe}
+            </span>
           </button>
-          {hasKfAtCurrent && hasSelection && (
+          {hasKfAtCurrent && canEditTrack && (
             <button
               type="button"
-              aria-label={t.removeKeyframe}
+              aria-label={isCameraTrack ? vs.cameraRemoveKeyframe : t.removeKeyframe}
               onClick={onRemoveKeyframe}
               className="p-1 rounded text-[#c97a7a] hover:bg-[#352023] cursor-pointer shrink-0"
             >
@@ -195,7 +288,7 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
           )}
 
           {/* Quick Easing Selector */}
-          {activeSegment && hasSelection && (
+          {activeSegment && canEditTrack && (
             <select
               aria-label={gs.graphTitle}
               value={activeEasing}
@@ -220,11 +313,11 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
           {/* Animation Graph Toggle */}
           <button
             type="button"
-            disabled={!hasSelection}
+            disabled={!canEditTrack}
             onClick={onToggleGraph}
             title={gs.graphTitle}
             className={`flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
-              !hasSelection
+              !canEditTrack
                 ? 'text-[#4e5460] cursor-not-allowed'
                 : graphOpen
                 ? 'bg-[#56a5ff]/20 text-[#86beff] border border-[#56a5ff]/40 cursor-pointer'
@@ -276,12 +369,36 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
             ref={trackRef}
             onPointerDown={(e) => {
               e.currentTarget.setPointerCapture(e.pointerId);
+              isScrubbingRef.current = true;
+              if (playing) {
+                resumeAfterScrubRef.current = true;
+                onSetPlaying(false);
+              } else {
+                resumeAfterScrubRef.current = false;
+              }
               scrubFromClientX(e.clientX);
             }}
             onPointerMove={(e) => {
-              if (e.buttons === 1) scrubFromClientX(e.clientX);
+              if (isScrubbingRef.current || e.buttons === 1) scrubFromClientX(e.clientX);
             }}
-            className="relative h-7 w-full rounded border border-[#2d3139] bg-[#131519] px-2 cursor-ew-resize"
+            onPointerUp={(e) => {
+              if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                e.currentTarget.releasePointerCapture(e.pointerId);
+              }
+              isScrubbingRef.current = false;
+              if (resumeAfterScrubRef.current) {
+                resumeAfterScrubRef.current = false;
+                onSetPlaying(true);
+              }
+            }}
+            onPointerCancel={() => {
+              isScrubbingRef.current = false;
+              if (resumeAfterScrubRef.current) {
+                resumeAfterScrubRef.current = false;
+                onSetPlaying(true);
+              }
+            }}
+            className="relative h-7 w-full touch-none rounded border border-[#2d3139] bg-[#131519] px-2 cursor-ew-resize"
           >
             {/* Subtle frame ticks */}
             <div className="pointer-events-none absolute inset-0 flex justify-between px-2 items-end pb-0.5">
@@ -303,31 +420,125 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
                     left: `${Math.max(0, Math.min(100, ((activeSegment.k0.frame - startFrame) / span) * 100))}%`,
                     width: `${Math.max(0, ((activeSegment.k1.frame - activeSegment.k0.frame) / span) * 100)}%`,
                   }}
-                  className="pointer-events-none absolute inset-y-1 rounded-sm bg-[#e87a2e]/12 border-x border-[#e87a2e]/30"
+                  className={`pointer-events-none absolute inset-y-1 rounded-sm border-x ${
+                    isCameraTrack
+                      ? 'bg-[#56a5ff]/15 border-[#56a5ff]/35'
+                      : 'bg-[#e87a2e]/12 border-[#e87a2e]/30'
+                  }`}
                 />
               )}
 
-              {/* Clickable keyframe diamonds for selected object */}
+              {/* Subtle camera keyframe dots while viewing object track */}
+              {!isCameraTrack &&
+                cameraKeyframes.map((ck) => {
+                  const pct = ((ck.frame - startFrame) / span) * 100;
+                  return (
+                    <span
+                      key={`cam_dot_${ck.frame}`}
+                      title={`${vs.trackCamera} ${ck.frame}`}
+                      style={{ left: `${pct}%` }}
+                      className="pointer-events-none absolute bottom-0.5 h-1.5 w-1.5 -translate-x-1/2 rounded-full bg-[#56a5ff]/80"
+                    />
+                  );
+                })}
+
+              {/* Draggable keyframe diamonds for active track */}
               {sortedKeyframes.map((kf) => {
-                const pct = ((kf.frame - startFrame) / span) * 100;
+                const isDraggingThis = dragPreviewKf?.from === kf.frame;
+                const displayFrame = isDraggingThis ? dragPreviewKf.to : kf.frame;
+                const pct = ((displayFrame - startFrame) / span) * 100;
                 const isActiveStart = activeSegment?.k0.frame === kf.frame;
+                const isOverOccupied =
+                  isDraggingThis &&
+                  dragPreviewKf.to !== dragPreviewKf.from &&
+                  sortedKeyframes.some((other) => other.frame === dragPreviewKf.to);
                 return (
-                  <button
+                  <div
                     key={kf.frame}
-                    type="button"
-                    aria-label={`${t.keyframe} ${kf.frame} (${gs.easingLabels[kf.easing ?? DEFAULT_EASING]})`}
-                    title={`${kf.frame} · ${gs.easingLabels[kf.easing ?? DEFAULT_EASING]}`}
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      onSetFrame(kf.frame);
-                    }}
                     style={{ left: `${pct}%` }}
-                    className={`absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rotate-45 border transition-colors cursor-pointer ${
-                      isActiveStart
-                        ? 'bg-[#ff9b50] border-white/80 z-10'
-                        : 'bg-[#e87a2e] border-[#111215] hover:bg-[#ff9b50]'
+                    className={`absolute top-1/2 -translate-x-1/2 -translate-y-1/2 ${
+                      isDraggingThis ? 'z-30' : isActiveStart ? 'z-10' : 'z-0'
                     }`}
-                  />
+                  >
+                    {isDraggingThis && (
+                      <div
+                        className={`pointer-events-none absolute -top-6 left-1/2 -translate-x-1/2 rounded px-1.5 py-0.5 text-[9.5px] font-mono font-semibold tabular-nums shadow-lg whitespace-nowrap ${
+                          isOverOccupied
+                            ? 'bg-[#ff5f5f] text-[#111215]'
+                            : isCameraTrack
+                            ? 'bg-[#56a5ff] text-[#111215]'
+                            : 'bg-[#e87a2e] text-[#111215]'
+                        }`}
+                      >
+                        {displayFrame}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      aria-label={`${isCameraTrack ? vs.trackCamera : t.keyframe} ${kf.frame} (${gs.easingLabels[kf.easing ?? DEFAULT_EASING]})`}
+                      title={`${kf.frame} · ${gs.easingLabels[kf.easing ?? DEFAULT_EASING]} · ${gs.dragKeyframeHint}`}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                        draggingKfRef.current = {
+                          from: kf.frame,
+                          to: kf.frame,
+                          startX: e.clientX,
+                          moved: false,
+                        };
+                        if (playing) onSetPlaying(false);
+                      }}
+                      onPointerMove={(e) => {
+                        const drag = draggingKfRef.current;
+                        if (!drag || drag.from !== kf.frame) return;
+                        e.stopPropagation();
+                        if (!drag.moved && Math.abs(e.clientX - drag.startX) < 3) return;
+                        const el = trackRef.current;
+                        if (!el) return;
+                        drag.moved = true;
+                        const rect = el.getBoundingClientRect();
+                        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                        const targetFrame = Math.round(startFrame + ratio * (endFrame - startFrame));
+                        drag.to = targetFrame;
+                        setDragPreviewKf({ from: drag.from, to: targetFrame });
+                      }}
+                      onPointerUp={(e) => {
+                        const drag = draggingKfRef.current;
+                        if (!drag || drag.from !== kf.frame) return;
+                        e.stopPropagation();
+                        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                          e.currentTarget.releasePointerCapture(e.pointerId);
+                        }
+                        draggingKfRef.current = null;
+                        setDragPreviewKf(null);
+                        if (drag.moved && drag.to !== drag.from && onMoveKeyframe) {
+                          onMoveKeyframe(drag.from, drag.to);
+                          onSetFrame(drag.to);
+                        } else {
+                          onSetFrame(kf.frame);
+                        }
+                      }}
+                      onPointerCancel={() => {
+                        draggingKfRef.current = null;
+                        setDragPreviewKf(null);
+                      }}
+                      className={`block h-3 w-3 rotate-45 border transition-colors ${
+                        isDraggingThis
+                          ? 'scale-125 cursor-grabbing ring-2 ring-white/50'
+                          : 'cursor-grab hover:scale-110'
+                      } ${
+                        isOverOccupied
+                          ? 'bg-[#ff5f5f] border-white'
+                          : isCameraTrack
+                          ? isActiveStart || isDraggingThis
+                            ? 'bg-[#86beff] border-white/80'
+                            : 'bg-[#56a5ff] border-[#111215] hover:bg-[#86beff]'
+                          : isActiveStart || isDraggingThis
+                          ? 'bg-[#ff9b50] border-white/80'
+                          : 'bg-[#e87a2e] border-[#111215] hover:bg-[#ff9b50]'
+                      }`}
+                    />
+                  </div>
                 );
               })}
 

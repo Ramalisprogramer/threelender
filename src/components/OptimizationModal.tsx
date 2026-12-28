@@ -33,6 +33,15 @@ import {
 } from '../i18n/engineStrings';
 
 import { getOutputFileLabel } from '../i18n/outputFileName';
+import { getTsImportStrings } from '../i18n/tsImportStrings';
+import { getSuperOptStrings } from '../i18n/superOptStrings';
+
+export interface SuperModalSettings {
+  errorTolerance: number;
+  enableQuantizedMesh: boolean;
+  enableContourSimplify: boolean;
+  enableCompactCode: boolean;
+}
 
 interface OptimizationModalProps {
   open: boolean;
@@ -46,6 +55,13 @@ interface OptimizationModalProps {
   onExportTS: (fileNameStem?: string) => void;
   onExportJSON: (fileNameStem?: string) => void;
   onExportGLB: (fileNameStem?: string) => void;
+  onExportOBJ: (fileNameStem?: string) => void;
+  onExportOBJMTL: (fileNameStem?: string) => void;
+  onExportSTL: (fileNameStem?: string) => void;
+  onExport3DS: (fileNameStem?: string) => void;
+  onExportDXF: (fileNameStem?: string) => void;
+  onExportZip: (fileNameStem?: string) => void;
+  onExportSceneJSON: (fileNameStem?: string) => void;
   onExportBinary: (fileNameStem?: string) => void;
   onCopyCode: (text: string) => void;
   onClose: () => void;
@@ -56,6 +72,8 @@ interface OptimizationModalProps {
   superResult: SuperOptimizationResult | null;
   superHasBackup: boolean;
   superApplied: boolean;
+  superSettings?: SuperModalSettings;
+  onUpdateSuperSettings?: (patch: Partial<SuperModalSettings>) => void;
   onSelectSuperMode: () => void;
   onRunSuperAgain: () => void;
   onApplySuperToScene: () => void;
@@ -84,6 +102,13 @@ export const OptimizationModal: React.FC<OptimizationModalProps> = ({
   onExportTS,
   onExportJSON,
   onExportGLB,
+  onExportOBJ,
+  onExportOBJMTL,
+  onExportSTL,
+  onExport3DS,
+  onExportDXF,
+  onExportZip,
+  onExportSceneJSON,
   onExportBinary,
   onCopyCode,
   onClose,
@@ -93,6 +118,8 @@ export const OptimizationModal: React.FC<OptimizationModalProps> = ({
   superResult,
   superHasBackup,
   superApplied,
+  superSettings,
+  onUpdateSuperSettings,
   onSelectSuperMode,
   onRunSuperAgain,
   onApplySuperToScene,
@@ -103,6 +130,8 @@ export const OptimizationModal: React.FC<OptimizationModalProps> = ({
   onExportSuperGLB,
 }) => {
   const { lang, t } = useI18n();
+  const tsStrings = getTsImportStrings(lang);
+  const superStrings = getSuperOptStrings(lang);
   const [viewTab, setViewTab] = useState<'analysis' | 'code'>('analysis');
   const [codeTab, setCodeTab] = useState<'js' | 'ts' | 'json'>('js');
   const [copied, setCopied] = useState(false);
@@ -389,6 +418,62 @@ export const OptimizationModal: React.FC<OptimizationModalProps> = ({
           </div>
         )}
 
+        {/* Super Optimization Settings Strip */}
+        {superActive && superSettings && onUpdateSuperSettings && (
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-[#2c3038] bg-[#15171c] px-4 py-2 text-[11px] text-[#c2c7d0]">
+            <label className="flex items-center gap-2 min-w-[200px]">
+              <span className="whitespace-nowrap">{superStrings.tolerance}</span>
+              <input
+                type="range"
+                min={0.002}
+                max={0.06}
+                step={0.002}
+                value={superSettings.errorTolerance}
+                onChange={(e) =>
+                  onUpdateSuperSettings({ errorTolerance: parseFloat(e.target.value) })
+                }
+                className="studio-slider w-24"
+              />
+              <span className="font-mono text-[#58c47d] tabular-nums w-10 text-right">
+                {(superSettings.errorTolerance * 100).toFixed(1)}%
+              </span>
+            </label>
+            <label className="flex items-center gap-1.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={superSettings.enableQuantizedMesh}
+                onChange={(e) =>
+                  onUpdateSuperSettings({ enableQuantizedMesh: e.target.checked })
+                }
+                className="accent-[#58c47d]"
+              />
+              <span>{superStrings.quantizedMesh}</span>
+            </label>
+            <label className="flex items-center gap-1.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={superSettings.enableContourSimplify}
+                onChange={(e) =>
+                  onUpdateSuperSettings({ enableContourSimplify: e.target.checked })
+                }
+                className="accent-[#58c47d]"
+              />
+              <span>{superStrings.contourSimplify}</span>
+            </label>
+            <label className="flex items-center gap-1.5 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={superSettings.enableCompactCode}
+                onChange={(e) =>
+                  onUpdateSuperSettings({ enableCompactCode: e.target.checked })
+                }
+                className="accent-[#58c47d]"
+              />
+              <span>{superStrings.compactCode}</span>
+            </label>
+          </div>
+        )}
+
         {/* Progress bar while Super Optimasiya runs */}
         {superActive && superRunning && (
           <div className="border-b border-[#2c3038] bg-[#14171c] px-4 py-3">
@@ -625,9 +710,32 @@ export const OptimizationModal: React.FC<OptimizationModalProps> = ({
                     <span className="flex items-center gap-1 text-[#58c47d]">
                       <ShieldCheck className="h-3.5 w-3.5" /> {t.optBackupReady}
                     </span>
+                    <span className="font-mono tabular-nums text-[#d6dae1]">
+                      {superStrings.drawCalls}: {ss.drawCallsBefore}→{ss.drawCallsAfter}
+                    </span>
                     <span>{t.optSharedGeo}: {ss.sharedGeometryCount}</span>
                     <span>{t.optSharedMat}: {ss.sharedMaterialCount} ({ss.totalUniqueMaterials} {t.optUnique})</span>
                     <span>{t.optInstancedGroups}: {ss.instancedGroupCount}</span>
+                    {ss.polyhedraRecognizedCount > 0 && (
+                      <span className="text-[#e87a2e]">
+                        {superStrings.polyhedraLabel}: {ss.polyhedraRecognizedCount}
+                      </span>
+                    )}
+                    {ss.contourPointsSaved > 0 && (
+                      <span className="text-[#58c47d]">
+                        {superStrings.contourPtsSaved}: -{ss.contourPointsSaved}
+                      </span>
+                    )}
+                    {ss.degenerateTrianglesRemoved > 0 && (
+                      <span className="text-[#8ab8ff]">
+                        {superStrings.degenerateRemoved}: -{ss.degenerateTrianglesRemoved}
+                      </span>
+                    )}
+                    {ss.quantizedMeshCount > 0 && (
+                      <span className="text-[#8ab8ff]">
+                        {superStrings.quantizedCount}: {ss.quantizedMeshCount}
+                      </span>
+                    )}
                     <span>{t.optDupTextures}: {ss.duplicateTextureCount}</span>
                     <span>UV: {ss.uvVerifiedCount}/{superResult.objects.length} · Normal: {ss.normalsVerifiedCount}/{superResult.objects.length}</span>
                     <span>{t.optAnimPreserved}</span>
@@ -829,141 +937,189 @@ export const OptimizationModal: React.FC<OptimizationModalProps> = ({
         </div>
 
         {/* Export Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#30343d] bg-[#16181d] px-4 py-2.5">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <label className="flex items-center gap-1.5 rounded border border-[#363b45] bg-[#111215] px-2 py-1 text-[11px]">
-              <span className="text-[#8d94a2] whitespace-nowrap">{getOutputFileLabel(lang)}:</span>
-              <input
-                type="text"
-                value={customName}
-                placeholder={defaultFileName}
-                onChange={(e) => {
-                  setIsEdited(true);
-                  setCustomName(e.target.value);
-                }}
-                className="w-36 bg-transparent font-mono text-[11px] text-[#eceef2] outline-none placeholder:text-[#5c6370]"
-              />
-            </label>
-            <span className="text-[11px] text-[#8d94a2] font-mono">
-              {superActive
-                ? ss
-                  ? `${t.optSavingsLabel}: ${fmtKB(ss.savedBytes)} (${ss.compressionPercent}%) · JSON: ${fmtKB(ss.jsonBytes)}`
-                  : '—'
-                : s
-                ? `${t.optSavingsLabel}: ${fmtKB(s.savedBytes)} (${s.compressionPercent}%) · JSON: ${fmtKB(s.jsonBytes)}`
-                : '—'}
-            </span>
-          </div>
-          {superActive ? (
-            <div className="flex flex-wrap items-center gap-1.5">
-              {superHasBackup && (
+        <div className="flex flex-col gap-2 border-t border-[#30343d] bg-[#16181d] px-4 py-2.5">
+          {/* Row 1: Output filename + savings + Super actions */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <label className="flex items-center gap-1.5 rounded border border-[#363b45] bg-[#111215] px-2 py-1 text-[11px]">
+                <span className="text-[#8d94a2] whitespace-nowrap">{getOutputFileLabel(lang)}:</span>
+                <input
+                  type="text"
+                  value={customName}
+                  placeholder={defaultFileName}
+                  onChange={(e) => {
+                    setIsEdited(true);
+                    setCustomName(e.target.value);
+                  }}
+                  className="w-36 bg-transparent font-mono text-[11px] text-[#eceef2] outline-none placeholder:text-[#5c6370]"
+                />
+              </label>
+              <span className="text-[11px] text-[#8d94a2] font-mono">
+                {superActive
+                  ? ss
+                    ? `${t.optSavingsLabel}: ${fmtKB(ss.savedBytes)} (${ss.compressionPercent}%) · ${superStrings.tsSize}: ${fmtKB(ss.tsBytes)} · JSON: ${fmtKB(ss.jsonBytes)}`
+                    : '—'
+                  : s
+                  ? `${t.optSavingsLabel}: ${fmtKB(s.savedBytes)} (${s.compressionPercent}%) · JSON: ${fmtKB(s.jsonBytes)}`
+                  : '—'}
+              </span>
+            </div>
+            {superActive && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {superHasBackup && (
+                  <button
+                    type="button"
+                    disabled={superRunning}
+                    onClick={onRestoreSuperBackup}
+                    className="flex items-center gap-1 rounded border border-[#f4a261]/50 bg-[#f4a261]/10 px-2.5 py-1.5 text-[11px] font-medium text-[#f4a261] hover:bg-[#f4a261]/20 disabled:opacity-40 cursor-pointer"
+                  >
+                    <RotateCcw className="h-3 w-3" /> {t.optRestoreOriginal}
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={superRunning}
-                  onClick={onRestoreSuperBackup}
-                  className="flex items-center gap-1 rounded border border-[#f4a261]/50 bg-[#f4a261]/10 px-2.5 py-1.5 text-[11px] font-medium text-[#f4a261] hover:bg-[#f4a261]/20 disabled:opacity-40 cursor-pointer"
+                  onClick={onRunSuperAgain}
+                  className="flex items-center gap-1 rounded border border-[#3a3f4a] bg-[#23262d] px-2.5 py-1.5 text-[11px] font-medium text-[#eceef2] hover:bg-[#2e333d] disabled:opacity-40 cursor-pointer"
                 >
-                  <RotateCcw className="h-3 w-3" /> {t.optRestoreOriginal}
+                  <Sparkles className="h-3 w-3 text-[#58c47d]" /> {t.optAnalyzeAgain}
                 </button>
-              )}
-              <button
-                type="button"
-                disabled={superRunning}
-                onClick={onRunSuperAgain}
-                className="flex items-center gap-1 rounded border border-[#3a3f4a] bg-[#23262d] px-2.5 py-1.5 text-[11px] font-medium text-[#eceef2] hover:bg-[#2e333d] disabled:opacity-40 cursor-pointer"
-              >
-                <Sparkles className="h-3 w-3 text-[#58c47d]" /> {t.optAnalyzeAgain}
-              </button>
-              <button
-                type="button"
-                disabled={!superResult || superRunning}
-                onClick={onApplySuperToScene}
-                className={`flex items-center gap-1 rounded border px-2.5 py-1.5 text-[11px] font-semibold disabled:opacity-40 cursor-pointer ${
-                  superApplied
-                    ? 'border-[#58c47d]/50 bg-[#58c47d]/15 text-[#58c47d]'
-                    : 'border-[#58c47d] bg-[#58c47d] text-[#111215] hover:bg-[#6bd18d]'
-                }`}
-              >
-                <Check className="h-3 w-3" />
-                {superApplied ? t.optApplied : t.optApplyToScene}
-              </button>
-              <button
-                type="button"
-                disabled={!superResult || superRunning}
-                onClick={() => onExportSuperJS(customName)}
-                className="flex items-center gap-1 rounded border border-[#3a3f4a] bg-[#23262d] px-2.5 py-1.5 text-[11px] font-medium text-[#eceef2] hover:bg-[#2e333d] disabled:opacity-40 cursor-pointer"
-              >
-                <FileCode2 className="h-3 w-3 text-[#e87a2e]" /> JS
-              </button>
-              <button
-                type="button"
-                disabled={!superResult || superRunning}
-                onClick={() => onExportSuperTS(customName)}
-                className="flex items-center gap-1 rounded border border-[#3a3f4a] bg-[#23262d] px-2.5 py-1.5 text-[11px] font-medium text-[#eceef2] hover:bg-[#2e333d] disabled:opacity-40 cursor-pointer"
-              >
-                <FileCode2 className="h-3 w-3 text-[#8ab8ff]" /> TS
-              </button>
-              <button
-                type="button"
-                disabled={!superResult || superRunning}
-                onClick={() => onExportSuperJSON(customName)}
-                className="flex items-center gap-1 rounded border border-[#3a3f4a] bg-[#23262d] px-2.5 py-1.5 text-[11px] font-medium text-[#eceef2] hover:bg-[#2e333d] disabled:opacity-40 cursor-pointer"
-              >
-                <Upload className="h-3 w-3" /> JSON
-              </button>
-              <button
-                type="button"
-                disabled={!superResult || superRunning}
-                onClick={() => onExportSuperGLB(customName)}
-                className="flex items-center gap-1 rounded border border-[#3a3f4a] bg-[#23262d] px-2.5 py-1.5 text-[11px] font-medium text-[#eceef2] hover:bg-[#2e333d] disabled:opacity-40 cursor-pointer"
-              >
-                <Upload className="h-3 w-3" /> GLB
-              </button>
-            </div>
-          ) : (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                disabled={!result}
-                onClick={() => onExportJS(customName)}
-                className="flex items-center gap-1 rounded border border-[#3a3f4a] bg-[#23262d] px-2.5 py-1.5 text-[11px] font-medium text-[#eceef2] hover:bg-[#2e333d] disabled:opacity-40 cursor-pointer"
-              >
-                <FileCode2 className="h-3 w-3 text-[#e87a2e]" /> JS
-              </button>
-              <button
-                type="button"
-                disabled={!result}
-                onClick={() => onExportTS(customName)}
-                className="flex items-center gap-1 rounded border border-[#3a3f4a] bg-[#23262d] px-2.5 py-1.5 text-[11px] font-medium text-[#eceef2] hover:bg-[#2e333d] disabled:opacity-40 cursor-pointer"
-              >
-                <FileCode2 className="h-3 w-3 text-[#8ab8ff]" /> TS
-              </button>
-              <button
-                type="button"
-                disabled={!result}
-                onClick={() => onExportJSON(customName)}
-                className="flex items-center gap-1 rounded border border-[#3a3f4a] bg-[#23262d] px-2.5 py-1.5 text-[11px] font-medium text-[#eceef2] hover:bg-[#2e333d] disabled:opacity-40 cursor-pointer"
-              >
-                <Upload className="h-3 w-3" /> Three.js JSON
-              </button>
-              <button
-                type="button"
-                disabled={!result}
-                onClick={() => onExportGLB(customName)}
-                className="flex items-center gap-1 rounded border border-[#3a3f4a] bg-[#23262d] px-2.5 py-1.5 text-[11px] font-medium text-[#eceef2] hover:bg-[#2e333d] disabled:opacity-40 cursor-pointer"
-              >
-                <Upload className="h-3 w-3" /> GLB
-              </button>
-              <button
-                type="button"
-                disabled={!result}
-                onClick={() => onExportBinary(customName)}
-                className="flex items-center gap-1.5 rounded bg-[#e87a2e] px-3 py-1.5 text-[11px] font-semibold text-[#111215] hover:bg-[#f28b42] disabled:opacity-40 cursor-pointer"
-              >
-                <Package className="h-3.5 w-3.5" /> Binary (.f3db)
-              </button>
-            </div>
-          )}
+                <button
+                  type="button"
+                  disabled={!superResult || superRunning}
+                  onClick={onApplySuperToScene}
+                  className={`flex items-center gap-1 rounded border px-2.5 py-1.5 text-[11px] font-semibold disabled:opacity-40 cursor-pointer ${
+                    superApplied
+                      ? 'border-[#58c47d]/50 bg-[#58c47d]/15 text-[#58c47d]'
+                      : 'border-[#58c47d] bg-[#58c47d] text-[#111215] hover:bg-[#6bd18d]'
+                  }`}
+                >
+                  <Check className="h-3 w-3" />
+                  {superApplied ? t.optApplied : t.optApplyToScene}
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* Row 2: All supported 3D Model formats + Code & Data formats */}
+          {(() => {
+            const exportDisabled = superActive ? !superResult || superRunning : !result;
+            const btnClass =
+              'flex items-center gap-1 rounded border border-[#3a3f4a] bg-[#23262d] px-2 py-1 text-[11px] font-medium text-[#eceef2] hover:bg-[#2e333d] disabled:opacity-40 cursor-pointer';
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#262a32] pt-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="mr-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#7c8494]">
+                    {tsStrings.optExportModelsGroup}:
+                  </span>
+                  <button
+                    type="button"
+                    disabled={exportDisabled}
+                    onClick={() => (superActive ? onExportSuperGLB(customName) : onExportGLB(customName))}
+                    className={btnClass}
+                  >
+                    <Upload className="h-3 w-3 text-[#58c47d]" /> GLB
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exportDisabled}
+                    onClick={() => onExportOBJ(customName)}
+                    className={btnClass}
+                  >
+                    <Upload className="h-3 w-3" /> OBJ
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exportDisabled}
+                    onClick={() => onExportOBJMTL(customName)}
+                    className={btnClass}
+                  >
+                    <Upload className="h-3 w-3" /> OBJ+MTL
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exportDisabled}
+                    onClick={() => onExportSTL(customName)}
+                    className={btnClass}
+                  >
+                    <Upload className="h-3 w-3" /> STL
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exportDisabled}
+                    onClick={() => onExport3DS(customName)}
+                    className={btnClass}
+                  >
+                    <Upload className="h-3 w-3" /> 3DS
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exportDisabled}
+                    onClick={() => onExportDXF(customName)}
+                    className={btnClass}
+                  >
+                    <Upload className="h-3 w-3" /> DXF
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exportDisabled}
+                    onClick={() => onExportZip(customName)}
+                    className={btnClass}
+                  >
+                    <Package className="h-3 w-3 text-[#f4a261]" /> {tsStrings.optExportZip}
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="mr-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#7c8494]">
+                    {tsStrings.optExportCodeGroup}:
+                  </span>
+                  <button
+                    type="button"
+                    disabled={exportDisabled}
+                    onClick={() => (superActive ? onExportSuperJS(customName) : onExportJS(customName))}
+                    className={btnClass}
+                  >
+                    <FileCode2 className="h-3 w-3 text-[#e87a2e]" /> JS
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exportDisabled}
+                    onClick={() => (superActive ? onExportSuperTS(customName) : onExportTS(customName))}
+                    className={btnClass}
+                  >
+                    <FileCode2 className="h-3 w-3 text-[#8ab8ff]" /> TS
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exportDisabled}
+                    onClick={() => (superActive ? onExportSuperJSON(customName) : onExportJSON(customName))}
+                    className={btnClass}
+                  >
+                    <Upload className="h-3 w-3" /> Three.js JSON
+                  </button>
+                  <button
+                    type="button"
+                    disabled={exportDisabled}
+                    onClick={() => onExportSceneJSON(customName)}
+                    className={btnClass}
+                  >
+                    <Upload className="h-3 w-3" /> {tsStrings.optExportSceneJson}
+                  </button>
+                  {!superActive && (
+                    <button
+                      type="button"
+                      disabled={!result}
+                      onClick={() => onExportBinary(customName)}
+                      className="flex items-center gap-1.5 rounded bg-[#e87a2e] px-2.5 py-1 text-[11px] font-semibold text-[#111215] hover:bg-[#f28b42] disabled:opacity-40 cursor-pointer"
+                    >
+                      <Package className="h-3.5 w-3.5" /> Binary (.f3db)
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
         </div>
       </div>
     </div>

@@ -4,12 +4,24 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import {
+  applyHologramMaterialShader,
+  applyNeonMaterialShader,
+  createProceduralSkyDome,
+  type ProceduralSkyDome,
+} from '../engine/skyAndNeon';
 import type {
+  CameraKeyframe,
   CameraPreset,
   CustomGeometryData,
   EditSubMode,
   EditorMode,
   MeshStats,
+  PrimitiveKind,
   SceneLightData,
   SceneObjectData,
   SculptBrushType,
@@ -26,9 +38,21 @@ import {
   deserializeGeometryData,
   extractUniqueVertices,
   getMeshStats,
+  getPrimitiveBottomOffset,
   serializeGeometryData,
 } from '../engine/geometryOps';
-import { sampleObjectTransformAtFrame } from '../engine/sceneModel';
+import { sampleCameraAtFrame, sampleObjectTransformAtFrame } from '../engine/sceneModel';
+
+export interface VideoRenderSession {
+  drawFrame: (
+    frame: number,
+    targetCanvas: HTMLCanvasElement,
+    frameIndex: number,
+    totalFrames: number,
+    cameraMode: 'scene' | 'turntable'
+  ) => void;
+  end: () => void;
+}
 
 export interface ViewportHandle {
   setCameraPreset: (preset: CameraPreset) => void;
@@ -38,6 +62,19 @@ export interface ViewportHandle {
   getBaseGeometryForObject: (id: string) => THREE.BufferGeometry | null;
   getEffectiveGeometryForObject: (id: string) => THREE.BufferGeometry | null;
   getLiveObjectTransform: (id: string) => { position: Vec3; rotation: Vec3; scale: Vec3 } | null;
+  getLiveCameraState: () => { position: Vec3; target: Vec3; fov: number } | null;
+  applyCameraState: (position: Vec3, target: Vec3, fov?: number) => void;
+  pickDropPosition: (
+    clientX: number,
+    clientY: number,
+    kind: PrimitiveKind
+  ) => { position: Vec3; surfaceY: number } | null;
+  setDropPreview: (pos: Vec3 | null, surfaceY?: number) => void;
+  beginVideoRenderSession: (
+    width: number,
+    height: number,
+    includeGrid: boolean
+  ) => VideoRenderSession | null;
 }
 
 interface Viewport3DProps {
@@ -45,6 +82,7 @@ interface Viewport3DProps {
   lights: SceneLightData[];
   world: WorldSettings;
   selectedId: string | null;
+  selectedIds?: string[];
   mode: EditorMode;
   editSubMode: EditSubMode;
   tool: TransformTool;
@@ -60,14 +98,22 @@ interface Viewport3DProps {
   startFrame: number;
   endFrame: number;
   fps: number;
-  onSelectObject: (id: string | null) => void;
+  onSelectObject: (id: string | null, additive?: boolean) => void;
   onObjectTransform: (id: string, position: Vec3, rotation: Vec3, scale: Vec3, commit: boolean) => void;
+  onObjectsTransform?: (
+    updates: Array<{ id: string; position: Vec3; rotation: Vec3; scale: Vec3 }>,
+    commit: boolean
+  ) => void;
+  onObjectTransformStart?: () => void;
+  onObjectTransformCancel?: () => void;
   onToggleFaceSelection: (faceIndex: number, additive: boolean) => void;
   onSelectVertex: (vertexIndex: number | null, vertexLocalPos: Vec3 | null) => void;
   onCommitCustomGeometry: (id: string, data: CustomGeometryData) => void;
   onFrameAdvance: (nextFrame: number) => void;
   onStatsChange: (sceneStats: MeshStats, selectedStats: MeshStats | null) => void;
   hdrEnvTexture?: THREE.DataTexture | null;
+  customSkyTexture?: THREE.DataTexture | null;
+  cameraKeyframes?: CameraKeyframe[];
 }
 
 function detectSoftwareGl(): boolean {
@@ -124,6 +170,7 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
     lights,
     world,
     selectedId,
+    selectedIds,
     mode,
     editSubMode,
     tool,
@@ -135,6 +182,8 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
     isPlaying,
     onStatsChange,
     hdrEnvTexture,
+    customSkyTexture,
+    cameraKeyframes,
   } = props;
   const { t } = useI18n();
   const mountRef = useRef<HTMLDivElement | null>(null);
@@ -158,32 +207,52 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
     scene: THREE.Scene;
     camera: THREE.PerspectiveCamera;
     controls: OrbitControls;
+    composer: EffectComposer;
+    bloomPass: UnrealBloomPass;
+    skyDome: ProceduralSkyDome;
+    renderFrame: (frameOverride?: number) => void;
     transformControls: TransformControls;
     transformHelper: THREE.Object3D;
     objectsRoot: THREE.Group;
     lightsRoot: THREE.Group;
+    objectLightsRoot: THREE.Group;
     helpersRoot: THREE.Group;
     gridHelper: THREE.GridHelper;
     axesHelper: THREE.AxesHelper;
     contactShadow: THREE.Mesh;
     hemiLight: THREE.HemisphereLight;
     selectionBox: THREE.LineSegments;
+    secondaryBoxesGroup: THREE.Group;
     editWireframe: THREE.LineSegments;
     editFaceHighlight: THREE.Mesh;
     editVertices: THREE.Points;
     sculptCursor: THREE.Mesh;
+    dropPreviewRing: THREE.Mesh;
+    holoTimeUniform: { value: number };
     meshMap: Map<string, THREE.Mesh>;
+    objectLightMap: Map<string, THREE.PointLight>;
     baseGeoMap: Map<string, THREE.BufferGeometry>;
     geoSigMap: Map<string, string>;
+    matStateMap: Map<string, { matRef: SceneObjectData['material']; shading: ShadingMode; hasVC: boolean }>;
+    unitEdgesGeo: THREE.EdgesGeometry;
     lightHelperMap: Map<string, THREE.Object3D>;
     uniqueVertsCache: THREE.Vector3[];
     isSoftwareGl: boolean;
     requestRender: () => void;
     cameraGoal: { pos: THREE.Vector3; target: THREE.Vector3 } | null;
     isDraggingGizmo: boolean;
+    isRenderingVideo: boolean;
     texCache: Map<string, THREE.Texture>;
     defaultEnvTex: THREE.Texture | null;
     activeHdrEnvTex: THREE.Texture | null;
+    prevSync: {
+      objects: SceneObjectData[] | null;
+      shading: ShadingMode | null;
+      selectedId: string | null;
+      selectedIds: string[] | undefined;
+      mode: EditorMode | null;
+      statsSig: string;
+    };
   } | null>(null);
 
   const buildMaterialForObject = (
@@ -265,6 +334,57 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
       }
     }
 
+    const glowMode = m.glowMode ?? 'none';
+    const emissiveHex =
+      glowMode !== 'none' && m.emissive.toLowerCase() === '#000000'
+        ? m.color
+        : m.emissive;
+
+    if (glowMode === 'hologram') {
+      const holoCol = new THREE.Color(emissiveHex);
+      const holoMat = new THREE.MeshStandardMaterial({
+        color: holoCol.clone().multiplyScalar(0.28),
+        vertexColors: hasVertexColors,
+        map,
+        normalMap,
+        roughness: 0.18,
+        metalness: 0.05,
+        emissive: holoCol,
+        emissiveIntensity: Math.min(2.2, Math.max(0.75, m.emissiveIntensity)),
+        transparent: true,
+        opacity: Math.min(m.opacity, 0.52),
+        depthWrite: false,
+        wireframe: m.wireframe,
+        flatShading: m.flatShading,
+        side: THREE.DoubleSide,
+      });
+      if (eng) {
+        applyHologramMaterialShader(holoMat, eng.holoTimeUniform);
+      }
+      return holoMat;
+    }
+
+    if (glowMode === 'neon' || glowMode === 'pulse') {
+      const neonCol = new THREE.Color(emissiveHex);
+      const neonMat = new THREE.MeshStandardMaterial({
+        color: neonCol.clone().multiplyScalar(0.16),
+        vertexColors: hasVertexColors,
+        map,
+        normalMap,
+        roughness: 0.14,
+        metalness: 0.05,
+        emissive: new THREE.Color('#000000'),
+        emissiveIntensity: 0,
+        transparent: m.opacity < 0.99,
+        opacity: m.opacity,
+        wireframe: m.wireframe,
+        flatShading: m.flatShading,
+        side: m.doubleSided ? THREE.DoubleSide : THREE.FrontSide,
+      });
+      applyNeonMaterialShader(neonMat, neonCol, { value: m.emissiveIntensity });
+      return neonMat;
+    }
+
     const usePhysical = m.clearcoat > 0 || m.transmission > 0;
     if (usePhysical) {
       return new THREE.MeshPhysicalMaterial({
@@ -274,7 +394,7 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
         normalMap,
         roughness: m.roughness,
         metalness: m.metalness,
-        emissive: new THREE.Color(m.emissive),
+        emissive: new THREE.Color(emissiveHex),
         emissiveIntensity: m.emissiveIntensity,
         clearcoat: m.clearcoat,
         clearcoatRoughness: 0.12,
@@ -296,7 +416,7 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
       normalMap,
       roughness: m.roughness,
       metalness: m.metalness,
-      emissive: new THREE.Color(m.emissive),
+      emissive: new THREE.Color(emissiveHex),
       emissiveIntensity: m.emissiveIntensity,
       transparent: m.opacity < 0.99,
       opacity: m.opacity,
@@ -377,36 +497,49 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
       if (!eng) return null;
       const prevHelperVis = eng.transformHelper.visible;
       const prevSelVis = eng.selectionBox.visible;
+      const prevSecVis = eng.secondaryBoxesGroup.visible;
       const prevEditWire = eng.editWireframe.visible;
       const prevEditFace = eng.editFaceHighlight.visible;
       const prevEditVert = eng.editVertices.visible;
       const prevSculpt = eng.sculptCursor.visible;
+      const prevDropRing = eng.dropPreviewRing.visible;
       const prevHelpers = eng.helpersRoot.visible;
 
       eng.transformHelper.visible = false;
       eng.selectionBox.visible = false;
+      eng.secondaryBoxesGroup.visible = false;
       eng.editWireframe.visible = false;
       eng.editFaceHighlight.visible = false;
       eng.editVertices.visible = false;
       eng.sculptCursor.visible = false;
+      eng.dropPreviewRing.visible = false;
       eng.helpersRoot.visible = false;
 
       const prevRatio = eng.renderer.getPixelRatio();
+      const capSize = new THREE.Vector2();
+      eng.renderer.getSize(capSize);
       if (!eng.isSoftwareGl && scale > 1) {
-        eng.renderer.setPixelRatio(Math.min(scale, 2));
+        const nextRatio = Math.min(scale, 2);
+        eng.renderer.setPixelRatio(nextRatio);
+        eng.composer.setPixelRatio(nextRatio);
+        eng.composer.setSize(capSize.x, capSize.y);
       }
-      eng.renderer.render(eng.scene, eng.camera);
+      eng.renderFrame();
       const dataUrl = eng.renderer.domElement.toDataURL('image/png');
       if (!eng.isSoftwareGl && scale > 1) {
         eng.renderer.setPixelRatio(prevRatio);
+        eng.composer.setPixelRatio(prevRatio);
+        eng.composer.setSize(capSize.x, capSize.y);
       }
 
       eng.transformHelper.visible = prevHelperVis;
       eng.selectionBox.visible = prevSelVis;
+      eng.secondaryBoxesGroup.visible = prevSecVis;
       eng.editWireframe.visible = prevEditWire;
       eng.editFaceHighlight.visible = prevEditFace;
       eng.editVertices.visible = prevEditVert;
       eng.sculptCursor.visible = prevSculpt;
+      eng.dropPreviewRing.visible = prevDropRing;
       eng.helpersRoot.visible = prevHelpers;
       eng.requestRender();
       return dataUrl;
@@ -444,7 +577,418 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
         scale: [m.scale.x, m.scale.y, m.scale.z],
       };
     },
+
+    getLiveCameraState() {
+      const eng = engineRef.current;
+      if (!eng) return null;
+      return {
+        position: [eng.camera.position.x, eng.camera.position.y, eng.camera.position.z],
+        target: [eng.controls.target.x, eng.controls.target.y, eng.controls.target.z],
+        fov: eng.camera.fov,
+      };
+    },
+
+    applyCameraState(position: Vec3, target: Vec3, fov?: number) {
+      const eng = engineRef.current;
+      if (!eng) return;
+      eng.cameraGoal = null;
+      eng.camera.position.set(position[0], position[1], position[2]);
+      eng.controls.target.set(target[0], target[1], target[2]);
+      if (typeof fov === 'number' && Number.isFinite(fov) && Math.abs(eng.camera.fov - fov) > 1e-3) {
+        eng.camera.fov = fov;
+        eng.camera.updateProjectionMatrix();
+      }
+      eng.controls.update();
+      eng.requestRender();
+    },
+
+    pickDropPosition(clientX: number, clientY: number, kind: PrimitiveKind) {
+      const eng = engineRef.current;
+      if (!eng) return null;
+      const rect = eng.renderer.domElement.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      const ndc = new THREE.Vector2(
+        ((clientX - rect.left) / rect.width) * 2 - 1,
+        -((clientY - rect.top) / rect.height) * 2 + 1
+      );
+      const rc = new THREE.Raycaster();
+      rc.setFromCamera(ndc, eng.camera);
+      const bottomOffset = getPrimitiveBottomOffset(kind);
+
+      const meshes = Array.from(eng.meshMap.values()).filter((m) => m.visible);
+      const hits = rc.intersectObjects(meshes, false);
+      if (hits.length > 0) {
+        const hit = hits[0];
+        const pt = hit.point.clone();
+        const worldNormal = new THREE.Vector3(0, 1, 0);
+        if (hit.face) {
+          const nMat = new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld);
+          worldNormal.copy(hit.face.normal).applyMatrix3(nMat).normalize();
+        }
+        const pos = pt.clone();
+        if (worldNormal.y > 0.45) {
+          pos.y = pt.y + bottomOffset;
+        } else {
+          pos.addScaledVector(worldNormal, Math.max(0.35, bottomOffset));
+        }
+        return {
+          position: [
+            Number(pos.x.toFixed(2)),
+            Number(pos.y.toFixed(2)),
+            Number(pos.z.toFixed(2)),
+          ] as Vec3,
+          surfaceY: Number(pt.y.toFixed(3)),
+        };
+      }
+
+      const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+      const hitPt = new THREE.Vector3();
+      if (rc.ray.intersectPlane(groundPlane, hitPt)) {
+        const x = THREE.MathUtils.clamp(hitPt.x, -45, 45);
+        const z = THREE.MathUtils.clamp(hitPt.z, -45, 45);
+        return {
+          position: [
+            Number(x.toFixed(2)),
+            Number(bottomOffset.toFixed(2)),
+            Number(z.toFixed(2)),
+          ] as Vec3,
+          surfaceY: 0,
+        };
+      }
+
+      return {
+        position: [0, Number(bottomOffset.toFixed(2)), 0] as Vec3,
+        surfaceY: 0,
+      };
+    },
+
+    setDropPreview(pos: Vec3 | null, surfaceY?: number) {
+      const eng = engineRef.current;
+      if (!eng) return;
+      if (!pos) {
+        if (eng.dropPreviewRing.visible) {
+          eng.dropPreviewRing.visible = false;
+          eng.requestRender();
+        }
+        return;
+      }
+      const ringY = (typeof surfaceY === 'number' ? surfaceY : 0) + 0.025;
+      eng.dropPreviewRing.position.set(pos[0], ringY, pos[2]);
+      eng.dropPreviewRing.visible = true;
+      eng.requestRender();
+    },
+
+    beginVideoRenderSession(width: number, height: number, includeGrid: boolean) {
+      const eng = engineRef.current;
+      if (!eng) return null;
+
+      const prevSize = new THREE.Vector2();
+      eng.renderer.getSize(prevSize);
+      const prevPixelRatio = eng.renderer.getPixelRatio();
+      const prevAspect = eng.camera.aspect;
+      const prevFov = eng.camera.fov;
+      const prevCamPos = eng.camera.position.clone();
+      const prevTarget = eng.controls.target.clone();
+      const prevDamping = eng.controls.enableDamping;
+
+      const prevHelperVis = eng.transformHelper.visible;
+      const prevSelVis = eng.selectionBox.visible;
+      const prevSecVis = eng.secondaryBoxesGroup.visible;
+      const prevEditWire = eng.editWireframe.visible;
+      const prevEditFace = eng.editFaceHighlight.visible;
+      const prevEditVert = eng.editVertices.visible;
+      const prevSculpt = eng.sculptCursor.visible;
+      const prevDropRing = eng.dropPreviewRing.visible;
+      const prevHelpers = eng.helpersRoot.visible;
+      const prevGrid = eng.gridHelper.visible;
+      const prevAxes = eng.axesHelper.visible;
+
+      const savedMeshTransforms = new Map<
+        string,
+        { pos: THREE.Vector3; rot: THREE.Euler; scale: THREE.Vector3 }
+      >();
+      eng.meshMap.forEach((mesh, id) => {
+        savedMeshTransforms.set(id, {
+          pos: mesh.position.clone(),
+          rot: mesh.rotation.clone(),
+          scale: mesh.scale.clone(),
+        });
+      });
+
+      const orbitOffset = prevCamPos.clone().sub(prevTarget);
+      const orbitRadius = Math.max(0.5, Math.hypot(orbitOffset.x, orbitOffset.z));
+      const orbitStartAngle = Math.atan2(orbitOffset.x, orbitOffset.z);
+      const orbitHeight = orbitOffset.y;
+
+      eng.isRenderingVideo = true;
+      eng.cameraGoal = null;
+      eng.controls.enableDamping = false;
+
+      eng.transformHelper.visible = false;
+      eng.selectionBox.visible = false;
+      eng.secondaryBoxesGroup.visible = false;
+      eng.editWireframe.visible = false;
+      eng.editFaceHighlight.visible = false;
+      eng.editVertices.visible = false;
+      eng.sculptCursor.visible = false;
+      eng.dropPreviewRing.visible = false;
+      eng.helpersRoot.visible = false;
+      eng.gridHelper.visible = includeGrid;
+      eng.axesHelper.visible = includeGrid;
+
+      eng.renderer.setPixelRatio(1);
+      eng.renderer.setSize(width, height, false);
+      eng.composer.setPixelRatio(1);
+      eng.composer.setSize(width, height);
+      eng.bloomPass.resolution.set(width, height);
+      eng.camera.aspect = width / Math.max(1, height);
+      eng.camera.updateProjectionMatrix();
+
+      let ended = false;
+
+      return {
+        drawFrame(
+          frame: number,
+          targetCanvas: HTMLCanvasElement,
+          frameIndex: number,
+          totalFrames: number,
+          cameraMode: 'scene' | 'turntable'
+        ) {
+          if (ended) return;
+          const p = propsRef.current;
+
+          // Update animated objects for this exact frame
+          for (const obj of p.objects) {
+            const mesh = eng.meshMap.get(obj.id);
+            if (!mesh) continue;
+            const sampled =
+              obj.keyframes.length > 0
+                ? sampleObjectTransformAtFrame(obj, frame)
+                : { position: obj.position, rotation: obj.rotation, scale: obj.scale };
+            mesh.position.set(sampled.position[0], sampled.position[1], sampled.position[2]);
+            mesh.rotation.set(sampled.rotation[0], sampled.rotation[1], sampled.rotation[2]);
+            mesh.scale.set(sampled.scale[0], sampled.scale[1], sampled.scale[2]);
+            const objLight = eng.objectLightMap.get(obj.id);
+            if (objLight) objLight.position.copy(mesh.position);
+          }
+
+          // Update camera for this exact frame
+          if (cameraMode === 'turntable') {
+            const progress = totalFrames > 1 ? frameIndex / totalFrames : 0;
+            const angle = orbitStartAngle + progress * Math.PI * 2;
+            eng.camera.position.set(
+              prevTarget.x + Math.sin(angle) * orbitRadius,
+              prevTarget.y + orbitHeight,
+              prevTarget.z + Math.cos(angle) * orbitRadius
+            );
+            eng.controls.target.copy(prevTarget);
+            eng.camera.fov = prevFov;
+            eng.camera.aspect = width / Math.max(1, height);
+            eng.camera.updateProjectionMatrix();
+            eng.camera.lookAt(prevTarget);
+          } else {
+            const camSample = sampleCameraAtFrame(p.cameraKeyframes, frame);
+            if (camSample) {
+              eng.camera.position.set(camSample.position[0], camSample.position[1], camSample.position[2]);
+              eng.controls.target.set(camSample.target[0], camSample.target[1], camSample.target[2]);
+              eng.camera.fov = camSample.fov;
+              eng.camera.aspect = width / Math.max(1, height);
+              eng.camera.updateProjectionMatrix();
+              eng.camera.lookAt(eng.controls.target);
+            } else {
+              eng.camera.position.copy(prevCamPos);
+              eng.controls.target.copy(prevTarget);
+              eng.camera.fov = prevFov;
+              eng.camera.aspect = width / Math.max(1, height);
+              eng.camera.updateProjectionMatrix();
+              eng.camera.lookAt(prevTarget);
+            }
+          }
+
+          eng.renderFrame(frame);
+          const ctx = targetCanvas.getContext('2d');
+          if (ctx) {
+            ctx.clearRect(0, 0, targetCanvas.width, targetCanvas.height);
+            ctx.drawImage(eng.renderer.domElement, 0, 0, targetCanvas.width, targetCanvas.height);
+          }
+        },
+        end() {
+          if (ended) return;
+          ended = true;
+          eng.renderer.setPixelRatio(prevPixelRatio);
+          eng.renderer.setSize(prevSize.x, prevSize.y, false);
+          eng.composer.setPixelRatio(prevPixelRatio);
+          eng.composer.setSize(prevSize.x, prevSize.y);
+          eng.bloomPass.resolution.set(prevSize.x, prevSize.y);
+          eng.camera.aspect = prevAspect;
+          eng.camera.fov = prevFov;
+          eng.camera.position.copy(prevCamPos);
+          eng.controls.target.copy(prevTarget);
+          eng.camera.updateProjectionMatrix();
+          eng.controls.enableDamping = prevDamping;
+          eng.controls.update();
+
+          savedMeshTransforms.forEach((tr, id) => {
+            const m = eng.meshMap.get(id);
+            if (m) {
+              m.position.copy(tr.pos);
+              m.rotation.copy(tr.rot);
+              m.scale.copy(tr.scale);
+              const objLight = eng.objectLightMap.get(id);
+              if (objLight) objLight.position.copy(tr.pos);
+            }
+          });
+
+          eng.transformHelper.visible = prevHelperVis;
+          eng.selectionBox.visible = prevSelVis;
+          eng.secondaryBoxesGroup.visible = prevSecVis;
+          eng.editWireframe.visible = prevEditWire;
+          eng.editFaceHighlight.visible = prevEditFace;
+          eng.editVertices.visible = prevEditVert;
+          eng.sculptCursor.visible = prevSculpt;
+          eng.dropPreviewRing.visible = prevDropRing;
+          eng.helpersRoot.visible = prevHelpers;
+          eng.gridHelper.visible = prevGrid;
+          eng.axesHelper.visible = prevAxes;
+
+          eng.isRenderingVideo = false;
+          eng.requestRender();
+        },
+      };
+    },
   }));
+
+  const clearSecondaryBoxes = (group: THREE.Group) => {
+    for (let i = 0; i < group.children.length; i++) {
+      group.children[i].visible = false;
+    }
+  };
+
+  const getActiveSelectionIds = () => {
+    const p = propsRef.current;
+    if (p.selectedIds && p.selectedIds.length > 0) return p.selectedIds;
+    return p.selectedId ? [p.selectedId] : [];
+  };
+
+  const updateSelectionBoxes = () => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    const p = propsRef.current;
+    const activeIds = getActiveSelectionIds();
+    const selMesh = p.selectedId ? eng.meshMap.get(p.selectedId) : null;
+    if (!selMesh || !selMesh.visible || p.mode !== 'object') {
+      eng.selectionBox.visible = false;
+      clearSecondaryBoxes(eng.secondaryBoxesGroup);
+      eng.secondaryBoxesGroup.visible = false;
+      return;
+    }
+
+    const visibleSelected = activeIds
+      .map((id) => ({ id, mesh: eng.meshMap.get(id) }))
+      .filter((entry): entry is { id: string; mesh: THREE.Mesh } => Boolean(entry.mesh && entry.mesh.visible));
+
+    const size = new THREE.Vector3();
+    const center = new THREE.Vector3();
+
+    if (visibleSelected.length > 1) {
+      const unionBox = new THREE.Box3();
+      let sharedMat = eng.secondaryBoxesGroup.userData.lineMat as THREE.LineBasicMaterial | undefined;
+      if (!sharedMat) {
+        sharedMat = new THREE.LineBasicMaterial({
+          color: 0xf0a46a,
+          transparent: true,
+          opacity: 0.65,
+        });
+        eng.secondaryBoxesGroup.userData.lineMat = sharedMat;
+      }
+      const anchorMat = (
+        Array.isArray(eng.selectionBox.material)
+          ? eng.selectionBox.material[0]
+          : eng.selectionBox.material
+      ) as THREE.LineBasicMaterial;
+
+      let poolIdx = 0;
+      for (const entry of visibleSelected) {
+        entry.mesh.updateWorldMatrix(true, false);
+        unionBox.expandByObject(entry.mesh);
+        if (!entry.mesh.geometry.boundingBox) {
+          entry.mesh.geometry.computeBoundingBox();
+        }
+        const bb = entry.mesh.geometry.boundingBox;
+        if (bb) {
+          bb.getSize(size);
+          bb.getCenter(center);
+          let line = eng.secondaryBoxesGroup.children[poolIdx] as THREE.LineSegments | undefined;
+          if (!line) {
+            line = new THREE.LineSegments(eng.unitEdgesGeo, sharedMat);
+            eng.secondaryBoxesGroup.add(line);
+          }
+          poolIdx += 1;
+          line.material = entry.id === p.selectedId ? anchorMat : sharedMat;
+          line.position
+            .copy(center)
+            .multiply(entry.mesh.scale)
+            .applyQuaternion(entry.mesh.quaternion)
+            .add(entry.mesh.position);
+          line.quaternion.copy(entry.mesh.quaternion);
+          line.scale.set(
+            (size.x + 0.015) * entry.mesh.scale.x,
+            (size.y + 0.015) * entry.mesh.scale.y,
+            (size.z + 0.015) * entry.mesh.scale.z
+          );
+          line.visible = true;
+        }
+      }
+      for (let i = poolIdx; i < eng.secondaryBoxesGroup.children.length; i++) {
+        eng.secondaryBoxesGroup.children[i].visible = false;
+      }
+      eng.secondaryBoxesGroup.visible = poolIdx > 0;
+
+      if (!unionBox.isEmpty()) {
+        unionBox.getSize(size);
+        unionBox.getCenter(center);
+        if (eng.selectionBox.geometry !== eng.unitEdgesGeo) {
+          eng.selectionBox.geometry.dispose();
+          eng.selectionBox.geometry = eng.unitEdgesGeo;
+        }
+        eng.selectionBox.position.copy(center);
+        eng.selectionBox.rotation.set(0, 0, 0);
+        eng.selectionBox.scale.set(size.x + 0.04, size.y + 0.04, size.z + 0.04);
+        eng.selectionBox.visible = true;
+      } else {
+        eng.selectionBox.visible = false;
+      }
+      return;
+    }
+
+    clearSecondaryBoxes(eng.secondaryBoxesGroup);
+    eng.secondaryBoxesGroup.visible = false;
+    selMesh.updateWorldMatrix(true, false);
+    const boxGeo = selMesh.geometry;
+    if (!boxGeo.boundingBox) {
+      boxGeo.computeBoundingBox();
+    }
+    if (boxGeo.boundingBox) {
+      boxGeo.boundingBox.getSize(size);
+      boxGeo.boundingBox.getCenter(center);
+      if (eng.selectionBox.geometry !== eng.unitEdgesGeo) {
+        eng.selectionBox.geometry.dispose();
+        eng.selectionBox.geometry = eng.unitEdgesGeo;
+      }
+      eng.selectionBox.position
+        .copy(center)
+        .multiply(selMesh.scale)
+        .applyQuaternion(selMesh.quaternion)
+        .add(selMesh.position);
+      eng.selectionBox.quaternion.copy(selMesh.quaternion);
+      eng.selectionBox.scale.set(
+        (size.x + 0.02) * selMesh.scale.x,
+        (size.y + 0.02) * selMesh.scale.y,
+        (size.z + 0.02) * selMesh.scale.z
+      );
+      eng.selectionBox.visible = true;
+    }
+  };
 
   // Helper to sync Edit Mode overlays onto selected mesh
   const syncOverlays = () => {
@@ -455,6 +999,8 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
 
     if (!selMesh || !selMesh.visible) {
       eng.selectionBox.visible = false;
+      clearSecondaryBoxes(eng.secondaryBoxesGroup);
+      eng.secondaryBoxesGroup.visible = false;
       eng.editWireframe.visible = false;
       eng.editFaceHighlight.visible = false;
       eng.editVertices.visible = false;
@@ -466,37 +1012,27 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
 
     // Selection outline box in Object Mode
     if (p.mode === 'object') {
-      selMesh.updateWorldMatrix(true, false);
-      const boxGeo = selMesh.geometry;
-      boxGeo.computeBoundingBox();
-      if (boxGeo.boundingBox) {
-        const size = new THREE.Vector3();
-        const center = new THREE.Vector3();
-        boxGeo.boundingBox.getSize(size);
-        boxGeo.boundingBox.getCenter(center);
-        const rawBox = new THREE.BoxGeometry(size.x + 0.02, size.y + 0.02, size.z + 0.02);
-        const edges = new THREE.EdgesGeometry(rawBox);
-        rawBox.dispose();
-        eng.selectionBox.geometry.dispose();
-        eng.selectionBox.geometry = edges;
-        eng.selectionBox.geometry.translate(center.x, center.y, center.z);
-        eng.selectionBox.position.copy(selMesh.position);
-        eng.selectionBox.rotation.copy(selMesh.rotation);
-        eng.selectionBox.scale.copy(selMesh.scale);
-        eng.selectionBox.visible = true;
-      }
+      updateSelectionBoxes();
       eng.editWireframe.visible = false;
       eng.editFaceHighlight.visible = false;
       eng.editVertices.visible = false;
       eng.sculptCursor.visible = false;
 
       if (p.tool !== 'select') {
-        eng.transformControls.attach(selMesh);
-        eng.transformControls.setMode(p.tool);
-        eng.transformControls.setSpace(p.space);
+        if (eng.transformControls.object !== selMesh) {
+          eng.transformControls.attach(selMesh);
+        }
+        if (eng.transformControls.getMode() !== p.tool) {
+          eng.transformControls.setMode(p.tool);
+        }
+        if (eng.transformControls.space !== p.space) {
+          eng.transformControls.setSpace(p.space);
+        }
         eng.transformHelper.visible = true;
       } else {
-        eng.transformControls.detach();
+        if (eng.transformControls.object) {
+          eng.transformControls.detach();
+        }
         eng.transformHelper.visible = false;
       }
       return;
@@ -505,6 +1041,8 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
     // Edit Mode overlays
     if (p.mode === 'edit') {
       eng.selectionBox.visible = false;
+      clearSecondaryBoxes(eng.secondaryBoxesGroup);
+      eng.secondaryBoxesGroup.visible = false;
       eng.sculptCursor.visible = false;
       eng.transformControls.detach();
       eng.transformHelper.visible = false;
@@ -625,6 +1163,11 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
     scene.background = new THREE.Color(propsRef.current.world.background);
     scene.fog = new THREE.FogExp2(propsRef.current.world.fogColor, propsRef.current.world.fogDensity);
 
+    // Procedural atmospheric Sky Dome (Rayleigh + Mie + clouds + stars + horizon glow)
+    const skyDome = createProceduralSkyDome();
+    skyDome.applyWorld(propsRef.current.world);
+    scene.add(skyDome.mesh);
+
     // Mandatory studio environment map via RoomEnvironment on every device
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
     const envTex = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
@@ -634,6 +1177,94 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
 
     const camera = new THREE.PerspectiveCamera(42, width / height, 0.08, 250);
     camera.position.set(5.6, 3.8, 6.2);
+
+    // HDR EffectComposer + UnrealBloomPass for real luminous neon glow
+    const glCtx = renderer.getContext();
+    const hasHalfFloatRT =
+      renderer.capabilities.isWebGL2 &&
+      Boolean(
+        glCtx.getExtension('EXT_color_buffer_float') ||
+          glCtx.getExtension('EXT_color_buffer_half_float')
+      );
+    const composerRT = new THREE.WebGLRenderTarget(width, height, {
+      type: hasHalfFloatRT ? THREE.HalfFloatType : THREE.UnsignedByteType,
+      samples: !isSoftwareGl && renderer.capabilities.isWebGL2 ? 4 : 0,
+    });
+    const composer = new EffectComposer(renderer, composerRT);
+    composer.setPixelRatio(renderer.getPixelRatio());
+    composer.setSize(width, height);
+    const renderPass = new RenderPass(scene, camera);
+    const bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(width, height),
+      propsRef.current.world.bloomStrength ?? 0.28,
+      propsRef.current.world.bloomRadius ?? 0.24,
+      propsRef.current.world.bloomThreshold ?? 1.38
+    );
+    // Shape mip weights tightly around light sources to eliminate giant screen-wide fog washout
+    const tightMipWeights = [1.0, 0.56, 0.22, 0.06, 0.015];
+    for (let i = 0; i < bloomPass.bloomTintColors.length; i++) {
+      const w = tightMipWeights[i] ?? 0.015;
+      bloomPass.bloomTintColors[i].set(w, w, w);
+    }
+    const outputPass = new OutputPass();
+    composer.addPass(renderPass);
+    composer.addPass(bloomPass);
+    composer.addPass(outputPass);
+
+    const holoTimeUniform = { value: 0 };
+    const objectLightMap = new Map<string, THREE.PointLight>();
+    const liveAnimStartMs = performance.now();
+
+    const renderFrame = (frameOverride?: number) => {
+      const p = propsRef.current;
+      const f = frameOverride ?? p.currentFrame;
+      const frameTimeSec = (f - 1) / Math.max(1, p.fps);
+      const glowTimeSec =
+        frameOverride !== undefined || p.isPlaying
+          ? frameTimeSec
+          : isSoftwareGl
+          ? 0
+          : (performance.now() - liveAnimStartMs) * 0.001;
+
+      holoTimeUniform.value = glowTimeSec;
+
+      // Rhythmic luminous modulation for per-object 'pulse' mode
+      const eng = engineRef.current;
+      if (eng) {
+        for (const obj of p.objects) {
+          if (!obj.visible || obj.material.glowMode !== 'pulse') continue;
+          const pulseFactor = 0.62 + 0.38 * Math.cos(glowTimeSec * 4.2);
+          const mesh = eng.meshMap.get(obj.id);
+          if (mesh && !Array.isArray(mesh.material)) {
+            const neonUniform = mesh.material.userData?.neonIntensityUniform as
+              | { value: number }
+              | undefined;
+            if (neonUniform) {
+              neonUniform.value = obj.material.emissiveIntensity * pulseFactor;
+            } else if ('emissiveIntensity' in mesh.material) {
+              (mesh.material as THREE.MeshStandardMaterial).emissiveIntensity =
+                obj.material.emissiveIntensity * pulseFactor;
+            }
+          }
+          const pt = objectLightMap.get(obj.id);
+          if (pt) {
+            const basePower =
+              obj.material.emitLightIntensity ?? Math.min(4.0, obj.material.emissiveIntensity * 1.5);
+            pt.intensity = basePower * pulseFactor;
+          }
+        }
+      }
+
+      if (skyDome.mesh.visible) {
+        skyDome.mesh.position.copy(camera.position);
+        skyDome.setTime(frameTimeSec);
+      }
+      if (p.world.bloomEnabled) {
+        composer.render();
+      } else {
+        renderer.render(scene, camera);
+      }
+    };
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = !isSoftwareGl;
@@ -651,9 +1282,11 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
 
     const objectsRoot = new THREE.Group();
     const lightsRoot = new THREE.Group();
+    const objectLightsRoot = new THREE.Group();
     const helpersRoot = new THREE.Group();
     scene.add(objectsRoot);
     scene.add(lightsRoot);
+    scene.add(objectLightsRoot);
     scene.add(helpersRoot);
 
     // Cool sky/ground hemisphere fill (never flat white ambient alone)
@@ -692,12 +1325,21 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
     scene.add(contactShadow);
 
     // Selection wireframe box
+    const _unitBox = new THREE.BoxGeometry(1, 1, 1);
+    const unitEdgesGeo = new THREE.EdgesGeometry(_unitBox);
+    _unitBox.dispose();
+
     const selectionBox = new THREE.LineSegments(
-      new THREE.BufferGeometry(),
+      unitEdgesGeo,
       new THREE.LineBasicMaterial({ color: 0xe87a2e, transparent: true, opacity: 0.9 })
     );
     selectionBox.visible = false;
     scene.add(selectionBox);
+
+    // Individual object wireframe boxes when multiple objects are selected
+    const secondaryBoxesGroup = new THREE.Group();
+    secondaryBoxesGroup.visible = false;
+    scene.add(secondaryBoxesGroup);
 
     // Edit Mode wireframe overlay
     const editWireframe = new THREE.LineSegments(
@@ -755,6 +1397,23 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
     sculptCursor.visible = false;
     scene.add(sculptCursor);
 
+    // Drag-and-drop 3D landing ring preview
+    const dropPreviewGeo = new THREE.RingGeometry(0.42, 0.56, 36);
+    dropPreviewGeo.rotateX(-Math.PI / 2);
+    const dropPreviewRing = new THREE.Mesh(
+      dropPreviewGeo,
+      new THREE.MeshBasicMaterial({
+        color: 0xe87a2e,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.92,
+        depthTest: false,
+      })
+    );
+    dropPreviewRing.renderOrder = 9;
+    dropPreviewRing.visible = false;
+    scene.add(dropPreviewRing);
+
     // Pacing & on-demand render scheduler
     let frameId = 0;
     let renderBusy = false;
@@ -798,6 +1457,10 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
         if (disposed) return;
         renderDirty = false;
         const eng = engineRef.current;
+        if (eng?.isRenderingVideo) {
+          renderBusy = false;
+          return;
+        }
         let keepGoing = false;
 
         if (eng?.cameraGoal) {
@@ -825,7 +1488,7 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
         }
 
         controls.update();
-        renderer.render(scene, camera);
+        renderFrame();
 
         const done = () => {
           renderBusy = false;
@@ -843,32 +1506,52 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
       scene,
       camera,
       controls,
+      composer,
+      bloomPass,
+      skyDome,
+      renderFrame,
       transformControls,
       transformHelper,
       objectsRoot,
       lightsRoot,
+      objectLightsRoot,
       helpersRoot,
       gridHelper,
       axesHelper,
       contactShadow,
       hemiLight,
       selectionBox,
+      secondaryBoxesGroup,
       editWireframe,
       editFaceHighlight,
       editVertices,
       sculptCursor,
+      dropPreviewRing,
+      holoTimeUniform,
       meshMap: new Map<string, THREE.Mesh>(),
+      objectLightMap,
       baseGeoMap: new Map<string, THREE.BufferGeometry>(),
       geoSigMap: new Map<string, string>(),
+      matStateMap: new Map<string, { matRef: SceneObjectData['material']; shading: ShadingMode; hasVC: boolean }>(),
+      unitEdgesGeo,
       lightHelperMap: new Map<string, THREE.Object3D>(),
       uniqueVertsCache: [] as THREE.Vector3[],
       isSoftwareGl,
       requestRender,
       cameraGoal: null as { pos: THREE.Vector3; target: THREE.Vector3 } | null,
       isDraggingGizmo: false,
+      isRenderingVideo: false,
       texCache: new Map<string, THREE.Texture>(),
       defaultEnvTex: envTex,
       activeHdrEnvTex: null as THREE.Texture | null,
+      prevSync: {
+        objects: null as SceneObjectData[] | null,
+        shading: null as ShadingMode | null,
+        selectedId: null as string | null,
+        selectedIds: undefined as string[] | undefined,
+        mode: null as EditorMode | null,
+        statsSig: '',
+      },
     };
     engineRef.current = engState;
 
@@ -877,28 +1560,167 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
     });
     controls.addEventListener('change', requestRender);
 
+    // Multi-object rigid group drag snapshot (relative to active anchor mesh)
+    let groupDrag: {
+      anchorId: string;
+      anchorPos0: THREE.Vector3;
+      anchorQuat0: THREE.Quaternion;
+      anchorScale0: THREE.Vector3;
+      others: Array<{
+        id: string;
+        mesh: THREE.Mesh;
+        pos0: THREE.Vector3;
+        quat0: THREE.Quaternion;
+        scale0: THREE.Vector3;
+      }>;
+    } | null = null;
+    const tmpDeltaPos = new THREE.Vector3();
+    const tmpDeltaQuat = new THREE.Quaternion();
+    const tmpAnchorInvQuat = new THREE.Quaternion();
+    const tmpOffset = new THREE.Vector3();
+    const tmpScaleRatio = new THREE.Vector3();
+
+    const applyGroupTransformFromAnchor = (anchorMesh: THREE.Mesh) => {
+      const updates: Array<{ id: string; position: Vec3; rotation: Vec3; scale: Vec3 }> = [];
+      const p = propsRef.current;
+      if (p.selectedId) {
+        updates.push({
+          id: p.selectedId,
+          position: [anchorMesh.position.x, anchorMesh.position.y, anchorMesh.position.z],
+          rotation: [anchorMesh.rotation.x, anchorMesh.rotation.y, anchorMesh.rotation.z],
+          scale: [anchorMesh.scale.x, anchorMesh.scale.y, anchorMesh.scale.z],
+        });
+      }
+      if (groupDrag && groupDrag.others.length > 0) {
+        const tcMode = transformControls.getMode();
+        if (tcMode === 'translate') {
+          tmpDeltaPos.subVectors(anchorMesh.position, groupDrag.anchorPos0);
+          for (const other of groupDrag.others) {
+            other.mesh.position.copy(other.pos0).add(tmpDeltaPos);
+            updates.push({
+              id: other.id,
+              position: [other.mesh.position.x, other.mesh.position.y, other.mesh.position.z],
+              rotation: [other.mesh.rotation.x, other.mesh.rotation.y, other.mesh.rotation.z],
+              scale: [other.mesh.scale.x, other.mesh.scale.y, other.mesh.scale.z],
+            });
+          }
+        } else if (tcMode === 'rotate') {
+          tmpAnchorInvQuat.copy(groupDrag.anchorQuat0).invert();
+          tmpDeltaQuat.multiplyQuaternions(anchorMesh.quaternion, tmpAnchorInvQuat);
+          for (const other of groupDrag.others) {
+            tmpOffset.subVectors(other.pos0, groupDrag.anchorPos0).applyQuaternion(tmpDeltaQuat);
+            other.mesh.position.copy(groupDrag.anchorPos0).add(tmpOffset);
+            other.mesh.quaternion.multiplyQuaternions(tmpDeltaQuat, other.quat0);
+            updates.push({
+              id: other.id,
+              position: [other.mesh.position.x, other.mesh.position.y, other.mesh.position.z],
+              rotation: [other.mesh.rotation.x, other.mesh.rotation.y, other.mesh.rotation.z],
+              scale: [other.mesh.scale.x, other.mesh.scale.y, other.mesh.scale.z],
+            });
+          }
+        } else if (tcMode === 'scale') {
+          tmpScaleRatio.set(
+            Math.abs(groupDrag.anchorScale0.x) > 1e-6
+              ? anchorMesh.scale.x / groupDrag.anchorScale0.x
+              : 1,
+            Math.abs(groupDrag.anchorScale0.y) > 1e-6
+              ? anchorMesh.scale.y / groupDrag.anchorScale0.y
+              : 1,
+            Math.abs(groupDrag.anchorScale0.z) > 1e-6
+              ? anchorMesh.scale.z / groupDrag.anchorScale0.z
+              : 1
+          );
+          for (const other of groupDrag.others) {
+            tmpOffset.subVectors(other.pos0, groupDrag.anchorPos0).multiply(tmpScaleRatio);
+            other.mesh.position.copy(groupDrag.anchorPos0).add(tmpOffset);
+            other.mesh.scale.copy(other.scale0).multiply(tmpScaleRatio);
+            updates.push({
+              id: other.id,
+              position: [other.mesh.position.x, other.mesh.position.y, other.mesh.position.z],
+              rotation: [other.mesh.rotation.x, other.mesh.rotation.y, other.mesh.rotation.z],
+              scale: [other.mesh.scale.x, other.mesh.scale.y, other.mesh.scale.z],
+            });
+          }
+        }
+      }
+      return updates;
+    };
+
+    const emitTransformUpdates = (
+      updates: Array<{ id: string; position: Vec3; rotation: Vec3; scale: Vec3 }>,
+      commit: boolean
+    ) => {
+      if (updates.length === 0) return;
+      const p = propsRef.current;
+      if (updates.length > 1 && p.onObjectsTransform) {
+        p.onObjectsTransform(updates, commit);
+      } else {
+        const u = updates[0];
+        p.onObjectTransform(u.id, u.position, u.rotation, u.scale, commit);
+      }
+    };
+
     transformControls.addEventListener('dragging-changed', (ev) => {
       const dragging = Boolean(ev.value);
       engState.isDraggingGizmo = dragging;
       controls.enabled = !dragging;
       const p = propsRef.current;
       if (p.selectedId) {
+        const activeIds = getActiveSelectionIds();
         if (editedAtFrameRef.current.frame !== p.currentFrame) {
           editedAtFrameRef.current = { frame: p.currentFrame, ids: new Set() };
         }
-        editedAtFrameRef.current.ids.add(p.selectedId);
-        if (!dragging) {
-          const m = engState.meshMap.get(p.selectedId);
-          if (m) {
-            p.onObjectTransform(
-              p.selectedId,
-              [m.position.x, m.position.y, m.position.z],
-              [m.rotation.x, m.rotation.y, m.rotation.z],
-              [m.scale.x, m.scale.y, m.scale.z],
-              true
-            );
-          }
+        for (const id of activeIds) {
+          editedAtFrameRef.current.ids.add(id);
         }
+        const m = engState.meshMap.get(p.selectedId);
+        if (dragging && m) {
+          const others: NonNullable<typeof groupDrag>['others'] = [];
+          for (const id of activeIds) {
+            if (id === p.selectedId) continue;
+            const om = engState.meshMap.get(id);
+            if (!om || !om.visible) continue;
+            others.push({
+              id,
+              mesh: om,
+              pos0: om.position.clone(),
+              quat0: om.quaternion.clone(),
+              scale0: om.scale.clone(),
+            });
+          }
+          groupDrag = {
+            anchorId: p.selectedId,
+            anchorPos0: m.position.clone(),
+            anchorQuat0: m.quaternion.clone(),
+            anchorScale0: m.scale.clone(),
+            others,
+          };
+          p.onObjectTransformStart?.();
+        } else if (!dragging) {
+          if (m && groupDrag) {
+            const moved =
+              m.position.distanceToSquared(groupDrag.anchorPos0) > 1e-10 ||
+              Math.abs(m.quaternion.angleTo(groupDrag.anchorQuat0)) > 1e-5 ||
+              m.scale.distanceToSquared(groupDrag.anchorScale0) > 1e-10;
+            if (moved) {
+              const updates = applyGroupTransformFromAnchor(m);
+              emitTransformUpdates(updates, true);
+            } else {
+              p.onObjectTransformCancel?.();
+            }
+          } else if (m) {
+            const updates = applyGroupTransformFromAnchor(m);
+            emitTransformUpdates(updates, true);
+          } else {
+            p.onObjectTransformCancel?.();
+          }
+          groupDrag = null;
+        }
+      } else {
+        if (!dragging) {
+          p.onObjectTransformCancel?.();
+        }
+        groupDrag = null;
       }
       requestRender();
     });
@@ -909,16 +1731,21 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
       if (!p.selectedId) return;
       const m = engState.meshMap.get(p.selectedId);
       if (!m) return;
-      engState.selectionBox.position.copy(m.position);
-      engState.selectionBox.rotation.copy(m.rotation);
-      engState.selectionBox.scale.copy(m.scale);
-      p.onObjectTransform(
-        p.selectedId,
-        [m.position.x, m.position.y, m.position.z],
-        [m.rotation.x, m.rotation.y, m.rotation.z],
-        [m.scale.x, m.scale.y, m.scale.z],
-        false
-      );
+      const updates = applyGroupTransformFromAnchor(m);
+      for (const u of updates) {
+        const objLight = engState.objectLightMap.get(u.id);
+        if (objLight) {
+          objLight.position.set(u.position[0], u.position[1], u.position[2]);
+        }
+      }
+      if (groupDrag && groupDrag.others.length > 0) {
+        updateSelectionBoxes();
+      } else {
+        engState.selectionBox.position.copy(m.position);
+        engState.selectionBox.rotation.copy(m.rotation);
+        engState.selectionBox.scale.copy(m.scale);
+      }
+      emitTransformUpdates(updates, false);
       requestRender();
     });
 
@@ -1064,13 +1891,14 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
       raycaster.setFromCamera(pointerNdc, camera);
 
       if (p.mode === 'object') {
+        const additive = e.ctrlKey || e.metaKey || e.shiftKey;
         const meshes = Array.from(engState.meshMap.values()).filter((m) => m.visible);
         const hits = raycaster.intersectObjects(meshes, false);
         if (hits.length > 0) {
           const hitId = hits[0].object.userData.objectId as string;
-          if (hitId) p.onSelectObject(hitId);
-        } else {
-          p.onSelectObject(null);
+          if (hitId) p.onSelectObject(hitId, additive);
+        } else if (!additive) {
+          p.onSelectObject(null, false);
         }
       } else if (p.mode === 'edit' && p.selectedId) {
         const mesh = engState.meshMap.get(p.selectedId);
@@ -1110,6 +1938,8 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+      composer.setSize(w, h);
+      bloomPass.resolution.set(w, h);
       requestRender();
     });
     resizeObserver.observe(container);
@@ -1146,8 +1976,13 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
       (Array.isArray(gridHelper.material) ? gridHelper.material : [gridHelper.material]).forEach((m) => m.dispose());
       axesHelper.geometry.dispose();
       (Array.isArray(axesHelper.material) ? axesHelper.material : [axesHelper.material]).forEach((m) => m.dispose());
-      selectionBox.geometry.dispose();
+      if (selectionBox.geometry !== unitEdgesGeo) {
+        selectionBox.geometry.dispose();
+      }
+      unitEdgesGeo.dispose();
       (Array.isArray(selectionBox.material) ? selectionBox.material : [selectionBox.material]).forEach((m) => m.dispose());
+      secondaryBoxesGroup.clear();
+      (secondaryBoxesGroup.userData.lineMat as THREE.Material | undefined)?.dispose();
       editWireframe.geometry.dispose();
       (Array.isArray(editWireframe.material) ? editWireframe.material : [editWireframe.material]).forEach((m) => m.dispose());
       editFaceHighlight.geometry.dispose();
@@ -1156,8 +1991,18 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
       (Array.isArray(editVertices.material) ? editVertices.material : [editVertices.material]).forEach((m) => m.dispose());
       sculptCursorGeo.dispose();
       (Array.isArray(sculptCursor.material) ? sculptCursor.material : [sculptCursor.material]).forEach((m) => m.dispose());
+      dropPreviewGeo.dispose();
+      (Array.isArray(dropPreviewRing.material) ? dropPreviewRing.material : [dropPreviewRing.material]).forEach((m) => m.dispose());
+      objectLightMap.forEach((pt) => pt.dispose());
+      objectLightMap.clear();
+      objectLightsRoot.clear();
       controls.dispose();
       transformControls.dispose();
+      skyDome.dispose();
+      bloomPass.dispose();
+      outputPass.dispose();
+      composer.dispose();
+      composerRT.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
@@ -1165,6 +2010,15 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
       engineRef.current = null;
     };
   }, []);
+
+  // Swap custom sky HDR texture when imported or cleared
+  useEffect(() => {
+    const eng = engineRef.current;
+    if (!eng) return;
+    eng.skyDome.setCustomHdrTexture(customSkyTexture ?? null);
+    eng.skyDome.applyWorld(propsRef.current.world, () => eng.requestRender());
+    eng.requestRender();
+  }, [customSkyTexture]);
 
   // Swap live HDR equirectangular environment map (or revert to RoomEnvironment)
   useEffect(() => {
@@ -1194,81 +2048,171 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
     const eng = engineRef.current;
     if (!eng) return;
 
-    const currentIds = new Set(objects.map((o) => o.id));
+    const structureChanged =
+      eng.prevSync.objects !== objects ||
+      eng.prevSync.shading !== shading ||
+      eng.prevSync.selectedId !== selectedId ||
+      eng.prevSync.selectedIds !== selectedIds ||
+      eng.prevSync.mode !== mode;
 
-    // Remove deleted meshes
-    eng.meshMap.forEach((mesh, id) => {
-      if (!currentIds.has(id)) {
-        eng.objectsRoot.remove(mesh);
-        mesh.geometry.dispose();
-        (Array.isArray(mesh.material) ? mesh.material : [mesh.material]).forEach((mat) => mat.dispose());
-        eng.meshMap.delete(id);
-        eng.baseGeoMap.get(id)?.dispose();
-        eng.baseGeoMap.delete(id);
-        eng.geoSigMap.delete(id);
-      }
-    });
+    // Detect frame change or playback start once per sync so keyframes re-drive animated objects cleanly
+    const frameChanged = prevFrameRef.current !== currentFrame;
+    if (frameChanged || isPlaying || editedAtFrameRef.current.frame !== currentFrame) {
+      editedAtFrameRef.current = { frame: currentFrame, ids: new Set() };
+    }
 
-    let totalVerts = 0;
-    let totalTris = 0;
-    let totalEdges = 0;
-    let selStats: MeshStats | null = null;
+    if (structureChanged) {
+      const currentIds = new Set(objects.map((o) => o.id));
 
-    for (const obj of objects) {
-      let mesh = eng.meshMap.get(obj.id);
-      const sig = buildGeometrySignature(obj);
+      // Remove deleted meshes
+      eng.meshMap.forEach((mesh, id) => {
+        if (!currentIds.has(id)) {
+          eng.objectsRoot.remove(mesh);
+          mesh.geometry.dispose();
+          (Array.isArray(mesh.material) ? mesh.material : [mesh.material]).forEach((mat) => mat.dispose());
+          eng.meshMap.delete(id);
+          eng.baseGeoMap.get(id)?.dispose();
+          eng.baseGeoMap.delete(id);
+          eng.geoSigMap.delete(id);
+          eng.matStateMap.delete(id);
+          const staleLight = eng.objectLightMap.get(id);
+          if (staleLight) {
+            eng.objectLightsRoot.remove(staleLight);
+            staleLight.dispose();
+            eng.objectLightMap.delete(id);
+          }
+        }
+      });
 
-      if (!mesh) {
-        const baseGeo = obj.customGeometry
-          ? deserializeGeometryData(obj.customGeometry)
-          : createPrimitiveGeometry(obj.kind, obj.params);
-        const effGeo = applyModifierStack(baseGeo, obj.modifiers);
-        const hasVC = Boolean(effGeo.getAttribute('color'));
-        const mat = buildMaterialForObject(obj, shading, eng.isSoftwareGl, hasVC);
-        mesh = new THREE.Mesh(effGeo, mat);
-        mesh.userData.objectId = obj.id;
-        eng.objectsRoot.add(mesh);
-        eng.meshMap.set(obj.id, mesh);
-        eng.baseGeoMap.set(obj.id, baseGeo);
-        eng.geoSigMap.set(obj.id, sig);
-      } else {
-        if (eng.geoSigMap.get(obj.id) !== sig) {
-          eng.baseGeoMap.get(obj.id)?.dispose();
+      let totalVerts = 0;
+      let totalTris = 0;
+      let totalEdges = 0;
+      let selStats: MeshStats | null = null;
+
+      for (const obj of objects) {
+        let mesh = eng.meshMap.get(obj.id);
+        const sig = buildGeometrySignature(obj);
+
+        if (!mesh) {
           const baseGeo = obj.customGeometry
             ? deserializeGeometryData(obj.customGeometry)
             : createPrimitiveGeometry(obj.kind, obj.params);
           const effGeo = applyModifierStack(baseGeo, obj.modifiers);
-          mesh.geometry.dispose();
-          mesh.geometry = effGeo;
+          const hasVC = Boolean(effGeo.getAttribute('color'));
+          const mat = buildMaterialForObject(obj, shading, eng.isSoftwareGl, hasVC);
+          mesh = new THREE.Mesh(effGeo, mat);
+          mesh.userData.objectId = obj.id;
+          eng.objectsRoot.add(mesh);
+          eng.meshMap.set(obj.id, mesh);
           eng.baseGeoMap.set(obj.id, baseGeo);
           eng.geoSigMap.set(obj.id, sig);
+          eng.matStateMap.set(obj.id, { matRef: obj.material, shading, hasVC });
+        } else {
+          if (eng.geoSigMap.get(obj.id) !== sig) {
+            eng.baseGeoMap.get(obj.id)?.dispose();
+            const baseGeo = obj.customGeometry
+              ? deserializeGeometryData(obj.customGeometry)
+              : createPrimitiveGeometry(obj.kind, obj.params);
+            const effGeo = applyModifierStack(baseGeo, obj.modifiers);
+            mesh.geometry.dispose();
+            mesh.geometry = effGeo;
+            eng.baseGeoMap.set(obj.id, baseGeo);
+            eng.geoSigMap.set(obj.id, sig);
+          }
+
+          // Only rebuild & recompile material when material config, shading mode, or vertex colors actually changed
+          const hasVC = Boolean(mesh.geometry.getAttribute('color'));
+          const prevMat = eng.matStateMap.get(obj.id);
+          if (
+            !prevMat ||
+            prevMat.matRef !== obj.material ||
+            prevMat.shading !== shading ||
+            prevMat.hasVC !== hasVC
+          ) {
+            (Array.isArray(mesh.material) ? mesh.material : [mesh.material]).forEach((m) => m.dispose());
+            mesh.material = buildMaterialForObject(obj, shading, eng.isSoftwareGl, hasVC);
+            eng.matStateMap.set(obj.id, { matRef: obj.material, shading, hasVC });
+          }
         }
 
-        // Update material
-        const hasVC = Boolean(mesh.geometry.getAttribute('color'));
-        (Array.isArray(mesh.material) ? mesh.material : [mesh.material]).forEach((m) => m.dispose());
-        mesh.material = buildMaterialForObject(obj, shading, eng.isSoftwareGl, hasVC);
+        mesh.visible = obj.visible;
+        mesh.castShadow = obj.castShadow && !eng.isSoftwareGl;
+        mesh.receiveShadow = obj.receiveShadow && !eng.isSoftwareGl;
+
+        // Per-object emitted PointLight sync (Neon / Lamp / Pulse / Luminous objects)
+        const wantsObjectLight =
+          obj.visible &&
+          Boolean(obj.material.emitLight) &&
+          ((obj.material.glowMode ?? 'none') !== 'none' || obj.material.emissiveIntensity > 0);
+        let objLight = eng.objectLightMap.get(obj.id);
+        if (wantsObjectLight) {
+          const lightHex =
+            obj.material.emissive.toLowerCase() !== '#000000'
+              ? obj.material.emissive
+              : obj.material.color;
+          const power =
+            obj.material.emitLightIntensity ??
+            Math.min(4.0, Math.max(1.2, obj.material.emissiveIntensity * 1.5));
+          const dist = obj.material.emitLightDistance ?? 6.5;
+          if (!objLight) {
+            objLight = new THREE.PointLight(lightHex, power, dist, 2);
+            eng.objectLightsRoot.add(objLight);
+            eng.objectLightMap.set(obj.id, objLight);
+          } else {
+            objLight.color.set(lightHex);
+            objLight.intensity = power;
+            objLight.distance = dist;
+          }
+          objLight.position.copy(mesh.position);
+        } else if (objLight) {
+          eng.objectLightsRoot.remove(objLight);
+          objLight.dispose();
+          eng.objectLightMap.delete(obj.id);
+        }
+
+        const transformSig = `${obj.position.join(',')}|${obj.rotation.join(',')}|${obj.scale.join(',')}`;
+        const prevSig = prevTransformSigRef.current.get(obj.id);
+        if (!frameChanged && !isPlaying && prevSig !== undefined && prevSig !== transformSig) {
+          editedAtFrameRef.current.ids.add(obj.id);
+        }
+        prevTransformSigRef.current.set(obj.id, transformSig);
+
+        if (obj.visible) {
+          const st = getMeshStats(mesh.geometry);
+          totalVerts += st.vertices;
+          totalTris += st.triangles;
+          totalEdges += st.edges;
+          if (obj.id === selectedId) {
+            selStats = st;
+          }
+        }
       }
 
-      mesh.visible = obj.visible;
-      mesh.castShadow = obj.castShadow && !eng.isSoftwareGl;
-      mesh.receiveShadow = obj.receiveShadow && !eng.isSoftwareGl;
-
-      // Detect frame change or playback start so keyframes re-drive animated objects
-      const frameChanged = prevFrameRef.current !== currentFrame;
-      if (frameChanged || isPlaying || editedAtFrameRef.current.frame !== currentFrame) {
-        editedAtFrameRef.current = { frame: currentFrame, ids: new Set() };
+      const statsSig = `${totalVerts}:${totalTris}:${totalEdges}:${selStats ? `${selStats.vertices}:${selStats.triangles}:${selStats.edges}` : 'none'}`;
+      if (statsSig !== eng.prevSync.statsSig) {
+        eng.prevSync.statsSig = statsSig;
+        onStatsChange({ vertices: totalVerts, triangles: totalTris, edges: totalEdges }, selStats);
       }
 
-      const transformSig = `${obj.position.join(',')}|${obj.rotation.join(',')}|${obj.scale.join(',')}`;
-      const prevSig = prevTransformSigRef.current.get(obj.id);
-      if (!frameChanged && !isPlaying && prevSig !== undefined && prevSig !== transformSig) {
-        editedAtFrameRef.current.ids.add(obj.id);
-      }
-      prevTransformSigRef.current.set(obj.id, transformSig);
+      // Expose key state on body for testability
+      document.body.dataset.mode = mode;
+      document.body.dataset.shading = shading;
+      document.body.dataset.objects = String(objects.length);
+      document.body.dataset.selected = selectedId ?? '';
+      document.body.dataset.selectedIds = (selectedIds && selectedIds.length > 0 ? selectedIds : selectedId ? [selectedId] : []).join(',');
 
-      // Apply keyframe sample unless the user just manually edited this object on the current frame
-      if (!eng.isDraggingGizmo) {
+      eng.prevSync.objects = objects;
+      eng.prevSync.shading = shading;
+      eng.prevSync.selectedId = selectedId;
+      eng.prevSync.selectedIds = selectedIds;
+      eng.prevSync.mode = mode;
+    }
+
+    // Fast transform-only pass (runs on every playback frame with zero material/geometry/stats overhead)
+    if (!eng.isDraggingGizmo) {
+      for (const obj of objects) {
+        const mesh = eng.meshMap.get(obj.id);
+        if (!mesh) continue;
         const isManuallyEditedAtFrame =
           !isPlaying &&
           editedAtFrameRef.current.frame === currentFrame &&
@@ -1280,26 +2224,30 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
         mesh.position.set(sampled.position[0], sampled.position[1], sampled.position[2]);
         mesh.rotation.set(sampled.rotation[0], sampled.rotation[1], sampled.rotation[2]);
         mesh.scale.set(sampled.scale[0], sampled.scale[1], sampled.scale[2]);
-      }
-
-      if (obj.visible) {
-        const st = getMeshStats(mesh.geometry);
-        totalVerts += st.vertices;
-        totalTris += st.triangles;
-        totalEdges += st.edges;
-        if (obj.id === selectedId) {
-          selStats = st;
+        const objLight = eng.objectLightMap.get(obj.id);
+        if (objLight) {
+          objLight.position.copy(mesh.position);
         }
       }
     }
 
-    onStatsChange({ vertices: totalVerts, triangles: totalTris, edges: totalEdges }, selStats);
-
-    // Expose key state on body for testability
-    document.body.dataset.mode = mode;
-    document.body.dataset.shading = shading;
-    document.body.dataset.objects = String(objects.length);
-    document.body.dataset.selected = selectedId ?? '';
+    // Drive camera smoothly from camera keyframes when frame advances or playback is active
+    if (!eng.isRenderingVideo && cameraKeyframes && cameraKeyframes.length > 0) {
+      const camFrameChanged = prevFrameRef.current !== currentFrame;
+      if (isPlaying || camFrameChanged) {
+        const camSample = sampleCameraAtFrame(cameraKeyframes, currentFrame);
+        if (camSample) {
+          eng.cameraGoal = null;
+          eng.camera.position.set(camSample.position[0], camSample.position[1], camSample.position[2]);
+          eng.controls.target.set(camSample.target[0], camSample.target[1], camSample.target[2]);
+          if (Math.abs(eng.camera.fov - camSample.fov) > 1e-3) {
+            eng.camera.fov = camSample.fov;
+            eng.camera.updateProjectionMatrix();
+          }
+          eng.controls.update();
+        }
+      }
+    }
 
     prevFrameRef.current = currentFrame;
     syncOverlays();
@@ -1307,6 +2255,7 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
   }, [
     objects,
     selectedId,
+    selectedIds,
     mode,
     editSubMode,
     tool,
@@ -1316,6 +2265,7 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
     selectedVertexIndex,
     currentFrame,
     isPlaying,
+    cameraKeyframes,
   ]);
 
   // Sync lights & world settings
@@ -1332,6 +2282,10 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
     eng.gridHelper.visible = world.showGrid;
     eng.axesHelper.visible = world.showAxes;
     eng.helpersRoot.visible = world.showLightHelpers;
+    eng.skyDome.applyWorld(world, () => eng.requestRender());
+    eng.bloomPass.strength = world.bloomStrength ?? 0.28;
+    eng.bloomPass.radius = world.bloomRadius ?? 0.24;
+    eng.bloomPass.threshold = world.bloomThreshold ?? 1.38;
 
     // Rebuild lights cleanly when lights/world change
     while (eng.lightsRoot.children.length > 0) {
@@ -1351,13 +2305,13 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
         dir.target.position.set(ld.target[0], ld.target[1], ld.target[2]);
         if (ld.castShadow && !eng.isSoftwareGl) {
           dir.castShadow = true;
-          dir.shadow.mapSize.set(1024, 1024);
+          dir.shadow.mapSize.set(2048, 2048);
           dir.shadow.camera.near = 0.5;
-          dir.shadow.camera.far = 35;
-          dir.shadow.camera.left = -8;
-          dir.shadow.camera.right = 8;
-          dir.shadow.camera.top = 8;
-          dir.shadow.camera.bottom = -8;
+          dir.shadow.camera.far = 55;
+          dir.shadow.camera.left = -14;
+          dir.shadow.camera.right = 14;
+          dir.shadow.camera.top = 14;
+          dir.shadow.camera.bottom = -14;
           dir.shadow.bias = -0.0005;
           dir.shadow.normalBias = 0.02;
         }
@@ -1395,15 +2349,16 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
     eng.requestRender();
   }, [lights, world]);
 
-  // Animation playback loop (paced cleanly on software WebGL)
+  // Animation playback loop (VSync requestAnimationFrame on GPU, paced fallback on software WebGL)
   useEffect(() => {
     if (!isPlaying) return;
+    let rafId = 0;
     let timerId = 0;
     let lastTime = performance.now();
     let accum = 0;
     let active = true;
 
-    const step = () => {
+    const advance = () => {
       if (!active) return;
       const now = performance.now();
       const dt = Math.min(0.1, (now - lastTime) / 1000);
@@ -1420,16 +2375,51 @@ export const Viewport3D = React.forwardRef<ViewportHandle, Viewport3DProps>((pro
         p.onFrameAdvance(next);
       }
       const eng = engineRef.current;
-      const delay = eng?.isSoftwareGl ? 110 : 16;
-      timerId = window.setTimeout(step, delay);
+      if (eng?.isSoftwareGl) {
+        timerId = window.setTimeout(advance, 90);
+      } else {
+        rafId = window.requestAnimationFrame(advance);
+      }
     };
-    timerId = window.setTimeout(step, 50);
+
+    const eng = engineRef.current;
+    if (eng?.isSoftwareGl) {
+      timerId = window.setTimeout(advance, 50);
+    } else {
+      rafId = window.requestAnimationFrame(advance);
+    }
 
     return () => {
       active = false;
+      window.cancelAnimationFrame(rafId);
       window.clearTimeout(timerId);
     };
   }, [isPlaying]);
+
+  // Smooth idle animation loop ONLY when visible Pulse or Hologram objects exist on GPU
+  const hasLiveGlowAnim = objects.some(
+    (o) => o.visible && (o.material.glowMode === 'pulse' || o.material.glowMode === 'hologram')
+  );
+  useEffect(() => {
+    const eng = engineRef.current;
+    if (!eng || isPlaying || !hasLiveGlowAnim || eng.isSoftwareGl) return;
+    let rafId = 0;
+    let lastMs = 0;
+    let active = true;
+    const tick = (now: number) => {
+      if (!active) return;
+      if (now - lastMs >= 33) {
+        lastMs = now;
+        eng.requestRender();
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      active = false;
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [hasLiveGlowAnim, isPlaying]);
 
   return (
     <div className="relative h-full w-full overflow-hidden bg-[#17191e]">

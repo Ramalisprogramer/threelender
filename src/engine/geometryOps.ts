@@ -115,6 +115,97 @@ export function createPrimitiveGeometry(
       return new THREE.CapsuleGeometry(params?.radius ?? 0.38, params?.height ?? 0.85, 8, 20);
     case 'icosahedron':
       return new THREE.IcosahedronGeometry(params?.radius ?? 0.7, 1);
+    case 'pyramid': {
+      const geo = new THREE.ConeGeometry(params?.radius ?? 0.72, params?.height ?? 1.2, 4, 2);
+      geo.rotateY(Math.PI / 4);
+      return geo;
+    }
+    case 'prism':
+      return new THREE.CylinderGeometry(
+        params?.radius ?? 0.64,
+        params?.radius ?? 0.64,
+        params?.height ?? 1.2,
+        3,
+        2
+      );
+    case 'octahedron':
+      return new THREE.OctahedronGeometry(params?.radius ?? 0.72, 0);
+    case 'dodecahedron':
+      return new THREE.DodecahedronGeometry(params?.radius ?? 0.68, 0);
+    case 'wedge': {
+      const w = params?.width ?? 1.2;
+      const h = params?.height ?? 0.9;
+      const d = params?.depth ?? 1.0;
+      const shape = new THREE.Shape();
+      shape.moveTo(-w * 0.5, -h * 0.5);
+      shape.lineTo(w * 0.5, -h * 0.5);
+      shape.lineTo(w * 0.5, h * 0.5);
+      shape.closePath();
+      const geo = new THREE.ExtrudeGeometry(shape, { depth: d, bevelEnabled: false });
+      geo.translate(0, 0, -d * 0.5);
+      geo.computeVertexNormals();
+      return geo;
+    }
+    case 'tube': {
+      const outerR = params?.radius ?? 0.58;
+      const innerR = outerR * 0.65;
+      const shape = new THREE.Shape();
+      shape.absarc(0, 0, outerR, 0, Math.PI * 2, false);
+      const hole = new THREE.Path();
+      hole.absarc(0, 0, innerR, 0, Math.PI * 2, true);
+      shape.holes.push(hole);
+      const depth = params?.height ?? 1.2;
+      const geo = new THREE.ExtrudeGeometry(shape, {
+        depth,
+        bevelEnabled: false,
+        curveSegments: Math.max(20, seg),
+      });
+      geo.center();
+      geo.rotateX(Math.PI / 2);
+      geo.computeVertexNormals();
+      return geo;
+    }
+    case 'hemisphere': {
+      const r = params?.radius ?? 0.7;
+      const dome = new THREE.SphereGeometry(r, Math.max(20, seg), 14, 0, Math.PI * 2, 0, Math.PI / 2);
+      const cap = new THREE.CircleGeometry(r, Math.max(20, seg));
+      cap.rotateX(Math.PI / 2);
+      const parts = [dome, cap].map((g) => {
+        const nonIdx = g.index ? g.toNonIndexed() : g;
+        nonIdx.computeVertexNormals();
+        if (!nonIdx.getAttribute('uv')) {
+          const count = nonIdx.getAttribute('position').count;
+          nonIdx.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(count * 2), 2));
+        }
+        return nonIdx;
+      });
+      const merged = mergeGeometries(parts, false);
+      parts.forEach((p) => p.dispose());
+      if (!merged) return dome;
+      merged.computeVertexNormals();
+      return merged;
+    }
+    case 'ring': {
+      const outerR = params?.radius ?? 0.72;
+      const innerR = outerR * 0.56;
+      const shape = new THREE.Shape();
+      shape.absarc(0, 0, outerR, 0, Math.PI * 2, false);
+      const hole = new THREE.Path();
+      hole.absarc(0, 0, innerR, 0, Math.PI * 2, true);
+      shape.holes.push(hole);
+      const geo = new THREE.ExtrudeGeometry(shape, {
+        depth: 0.14,
+        bevelEnabled: true,
+        bevelThickness: 0.02,
+        bevelSize: 0.02,
+        bevelSegments: 2,
+        curveSegments: Math.max(24, seg),
+      });
+      geo.center();
+      geo.rotateX(Math.PI / 2);
+      geo.computeVertexNormals();
+      return geo;
+    }
     case 'vase': {
       const pts: THREE.Vector2[] = [
         new THREE.Vector2(0.0, 0.0),
@@ -239,6 +330,14 @@ export function createPrimitiveGeometry(
     default:
       return new THREE.BoxGeometry(1, 1, 1, 2, 2, 2);
   }
+}
+
+export function getPrimitiveBottomOffset(kind: PrimitiveKind): number {
+  const geo = createPrimitiveGeometry(kind);
+  geo.computeBoundingBox();
+  const minY = geo.boundingBox ? geo.boundingBox.min.y : -0.5;
+  geo.dispose();
+  return Math.max(0, -minY);
 }
 
 export function serializeGeometryData(geo: THREE.BufferGeometry): CustomGeometryData {

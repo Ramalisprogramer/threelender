@@ -208,3 +208,71 @@ test('optimizeScene groups repeated identical objects into InstancedMesh and ded
   geoB.dispose();
   geoC.dispose();
 });
+
+test('optimizeScene preserves camera, cameraKeyframes, fps, and object animations across JS, TS, JSON, and F3DB', () => {
+  const obj = createSceneObject('cube', {
+    id: 'anim_opt_cube',
+    name: 'AnimCube',
+    keyframes: [
+      { frame: 1, position: [0.42000000000000004, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1], easing: 'linear' },
+      { frame: 31, position: [3, 0, 0], rotation: [0, 1, 0], scale: [1, 1, 1], easing: 'linear' },
+    ],
+  });
+  const geo = createPrimitiveGeometry('cube');
+  const cam = { position: [5.12345, 3, 7] as [number, number, number], target: [0, 1, 0] as [number, number, number], fov: 44.567 };
+  const camKfs = [
+    { frame: 1, position: [5, 3, 7] as [number, number, number], target: [0, 1, 0] as [number, number, number], fov: 45, easing: 'linear' as const },
+    { frame: 31, position: [-5, 4, 6] as [number, number, number], target: [0, 1, 0] as [number, number, number], fov: 55, easing: 'linear' as const },
+  ];
+
+  const res = optimizeScene(
+    [{ data: obj, geometry: geo }],
+    'FullOpt',
+    'balanced',
+    undefined,
+    undefined,
+    undefined,
+    { camera: cam, cameraKeyframes: camKfs, fps: 30 }
+  );
+
+  for (const code of [res.jsCode, res.tsCode]) {
+    assert.match(code, /export const animationFps = 30;/);
+    assert.match(code, /export const cameraConfig/);
+    assert.match(code, /export function createCamera\(/);
+    assert.match(code, /export const cameraKeyframesData/);
+    assert.match(code, /export function sampleCameraAtFrame\(/);
+    assert.match(code, /export function createAnimationClip\(/);
+    assert.ok(!code.includes('0.42000000000000004'));
+  }
+
+  const json = JSON.parse(res.threeJson) as {
+    object: { userData?: { threelender?: { fps: number; camera: { fov: number }; cameraKeyframes: unknown[] } }; children?: { name?: string; type?: string }[] };
+    animations?: { tracks: { name: string }[] }[];
+  };
+  assert.equal(json.object.userData?.threelender?.fps, 30);
+  assert.equal(json.object.userData?.threelender?.camera.fov, 44.57);
+  assert.equal(json.object.userData?.threelender?.cameraKeyframes.length, 2);
+  assert.ok(json.object.children?.some((c) => c.type === 'PerspectiveCamera' && c.name === 'Threelender_Camera'));
+  assert.ok(json.animations?.[0].tracks.some((t) => t.name === 'Threelender_Camera.position'));
+  assert.ok(json.animations?.[0].tracks.some((t) => t.name === 'Threelender_Camera.quaternion'));
+  assert.ok(json.animations?.[0].tracks.some((t) => t.name === 'AnimCube.position'));
+
+  // Decode F3DB header & verify manifest preserves camera, cameraKeyframes, fps, keyframes
+  const view = new DataView(res.binaryBuffer);
+  const manifestLen = view.getUint32(8, true);
+  const manifestJson = new TextDecoder().decode(new Uint8Array(res.binaryBuffer, 12, manifestLen)).replace(/\0+$/, '');
+  const manifest = JSON.parse(manifestJson) as {
+    fps?: number;
+    camera?: { fov: number };
+    cameraKeyframes?: unknown[];
+    keyframes?: unknown[];
+  };
+  assert.equal(manifest.fps, 30);
+  assert.equal(manifest.camera?.fov, 44.57);
+  assert.equal(manifest.cameraKeyframes?.length, 2);
+  assert.equal(manifest.keyframes?.length, 1);
+
+  res.dispose();
+  geo.dispose();
+});
+

@@ -3,6 +3,19 @@ import { MAX_CODE_SHAPE_TRIANGLES, type CodeShapeStats } from './codeShapeRunner
 
 export const SANDBOX_EXECUTION_TIMEOUT_MS = 1200;
 
+export interface SerializedTexturePayload {
+  id: number;
+  width: number;
+  height: number;
+  pixels: Uint8ClampedArray;
+  repeatX: number;
+  repeatY: number;
+  wrapS: number;
+  wrapT: number;
+  isSRGB: boolean;
+  flipY: boolean;
+}
+
 export interface SerializedMaterialPayload {
   type: 'basic' | 'lambert' | 'phong' | 'physical' | 'standard';
   color: number;
@@ -18,6 +31,11 @@ export interface SerializedMaterialPayload {
   clearcoatRoughness: number;
   flatShading: boolean;
   vertexColors: boolean;
+  mapTexId?: number | null;
+  polygonOffset?: boolean;
+  polygonOffsetFactor?: number;
+  polygonOffsetUnits?: number;
+  depthWrite?: boolean;
 }
 
 export interface SerializedMeshPayload {
@@ -29,10 +47,13 @@ export interface SerializedMeshPayload {
   colors: Float32Array | null;
   indices: Uint32Array | null;
   material: SerializedMaterialPayload;
+  castShadow?: boolean;
+  receiveShadow?: boolean;
 }
 
 export interface SerializedCodeShapePayload {
   meshes: SerializedMeshPayload[];
+  textures?: SerializedTexturePayload[];
   stats: CodeShapeStats;
 }
 
@@ -90,7 +111,76 @@ const WORKER_RUNNER_BODY = `
     return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
   }
 
-  function serializeMat(mat, hasVertexColors) {
+  var MAX_TEXTURES = 64;
+  var MAX_TEX_DIM = 512;
+
+  function createSandboxDocumentShim() {
+    if (typeof OffscreenCanvas === 'undefined') return undefined;
+    return {
+      createElement: function (tag) {
+        if (String(tag || '').toLowerCase() === 'canvas') {
+          var c = new OffscreenCanvas(256, 256);
+          return c;
+        }
+        return null;
+      }
+    };
+  }
+
+  function extractTexturePayload(tex, texRegistry, texList, transferables) {
+    if (!tex || !tex.image || typeof tex.uuid !== 'string') return null;
+    if (Object.prototype.hasOwnProperty.call(texRegistry, tex.uuid)) {
+      return texRegistry[tex.uuid];
+    }
+    if (texList.length >= MAX_TEXTURES) return null;
+    try {
+      var img = tex.image;
+      var srcW = Number(img.width) || 0;
+      var srcH = Number(img.height) || 0;
+      if (srcW < 1 || srcH < 1) return null;
+      var scale = Math.min(1, MAX_TEX_DIM / Math.max(srcW, srcH));
+      var w = Math.max(1, Math.round(srcW * scale));
+      var h = Math.max(1, Math.round(srcH * scale));
+      var pixels = null;
+      if (scale === 1 && typeof img.getContext === 'function') {
+        var existingCtx = img.getContext('2d');
+        if (existingCtx && typeof existingCtx.getImageData === 'function') {
+          pixels = existingCtx.getImageData(0, 0, w, h).data;
+        }
+      }
+      if (!pixels && typeof OffscreenCanvas !== 'undefined') {
+        var tmp = new OffscreenCanvas(w, h);
+        var tctx = tmp.getContext('2d');
+        if (tctx) {
+          tctx.drawImage(img, 0, 0, w, h);
+          pixels = tctx.getImageData(0, 0, w, h).data;
+        }
+      }
+      if (!pixels) return null;
+      var copy = new Uint8ClampedArray(pixels);
+      var id = texList.length;
+      texRegistry[tex.uuid] = id;
+      var isSRGB = tex.colorSpace === THREE.SRGBColorSpace || tex.colorSpace === 'srgb';
+      texList.push({
+        id: id,
+        width: w,
+        height: h,
+        pixels: copy,
+        repeatX: tex.repeat && Number.isFinite(tex.repeat.x) ? tex.repeat.x : 1,
+        repeatY: tex.repeat && Number.isFinite(tex.repeat.y) ? tex.repeat.y : 1,
+        wrapS: typeof tex.wrapS === 'number' ? tex.wrapS : THREE.RepeatWrapping,
+        wrapT: typeof tex.wrapT === 'number' ? tex.wrapT : THREE.RepeatWrapping,
+        isSRGB: Boolean(isSRGB),
+        flipY: tex.flipY !== false
+      });
+      transferables.push(copy.buffer);
+      return id;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function serializeMat(mat, hasVertexColors, texRegistry, texList, transferables) {
     var m = mat || {};
     var type = 'standard';
     if (m.isMeshPhysicalMaterial) type = 'physical';
@@ -100,6 +190,7 @@ const WORKER_RUNNER_BODY = `
 
     var colorHex = m.color && typeof m.color.getHex === 'function' ? m.color.getHex() : (hasVertexColors ? 0xffffff : 0xe87a2e);
     var emissiveHex = m.emissive && typeof m.emissive.getHex === 'function' ? m.emissive.getHex() : 0x000000;
+    var mapTexId = m.map ? extractTexturePayload(m.map, texRegistry, texList, transferables) : null;
 
     return {
       type: type,
@@ -115,7 +206,12 @@ const WORKER_RUNNER_BODY = `
       clearcoat: clampNum(m.clearcoat, 0),
       clearcoatRoughness: clampNum(m.clearcoatRoughness, 0.1),
       flatShading: Boolean(m.flatShading),
-      vertexColors: Boolean(m.vertexColors) || (hasVertexColors && !m.isMeshBasicMaterial && m.vertexColors !== false)
+      vertexColors: Boolean(m.vertexColors) || (hasVertexColors && !m.isMeshBasicMaterial && m.vertexColors !== false),
+      mapTexId: mapTexId,
+      polygonOffset: Boolean(m.polygonOffset),
+      polygonOffsetFactor: clampNum(m.polygonOffsetFactor, 0),
+      polygonOffsetUnits: clampNum(m.polygonOffsetUnits, 0),
+      depthWrite: m.depthWrite !== false
     };
   }
 
@@ -227,6 +323,42 @@ const WORKER_RUNNER_BODY = `
         root.add(new THREE.Mesh(val, mat));
         return true;
       }
+      if (val && typeof val === 'object') {
+        if (val.scene && val.scene.isObject3D) {
+          root.add(val.scene);
+          return true;
+        }
+        if (val.rootGroup && val.rootGroup.isObject3D) {
+          root.add(val.rootGroup);
+          return true;
+        }
+        if (val.group && val.group.isObject3D) {
+          root.add(val.group);
+          return true;
+        }
+        if (val.root && val.root.isObject3D) {
+          root.add(val.root);
+          return true;
+        }
+        if (val.object && val.object.isObject3D) {
+          root.add(val.object);
+          return true;
+        }
+        if (val.mesh && val.mesh.isObject3D) {
+          root.add(val.mesh);
+          return true;
+        }
+        if (val.model && typeof val.model === 'object') {
+          if (val.model.group && val.model.group.isObject3D) {
+            root.add(val.model.group);
+            return true;
+          }
+          if (val.model.root && val.model.root.isObject3D) {
+            root.add(val.model.root);
+            return true;
+          }
+        }
+      }
       return false;
     }
     if (attach(returned)) return root;
@@ -250,13 +382,15 @@ const WORKER_RUNNER_BODY = `
     var helperGroup = new THREE.Group();
 
     try {
+      var docShim = createSandboxDocumentShim();
       var runner = new Function(
         'THREE',
         'scene',
         'group',
+        'document',
         'return (function () {\\n"use strict";\\n' + code + '\\n})();'
       );
-      var returned = runner(THREE, sceneGroup, helperGroup);
+      var returned = runner(THREE, sceneGroup, helperGroup, docShim);
       var root = wrapReturned(returned, sceneGroup, helperGroup);
       if (!root) {
         self.postMessage({ type: 'RESULT', id: id, ok: false, error: 'NO_OBJECT_RETURNED' });
@@ -266,14 +400,21 @@ const WORKER_RUNNER_BODY = `
       root.updateMatrixWorld(true);
 
       var meshes = [];
+      var texRegistry = Object.create(null);
+      var texList = [];
       var transferables = [];
       var totalVerts = 0;
       var totalTris = 0;
       var hasVertexColors = false;
       var abortedTooMany = false;
 
+      var tmpInstMat = new THREE.Matrix4();
+      var tmpCombinedMat = new THREE.Matrix4();
+      var tmpInstCol = new THREE.Color();
+
       root.traverse(function (child) {
         if (abortedTooMany || !child.isMesh || !child.geometry) return;
+        if (child.name === '__threelender_sky_dome__') return;
         var geo = child.geometry;
         var posAttr = geo.getAttribute('position');
         if (!posAttr || posAttr.count < 3) return;
@@ -283,38 +424,71 @@ const WORKER_RUNNER_BODY = `
           ? geo.groups
           : [{ start: 0, count: geo.getIndex() ? geo.getIndex().count : posAttr.count, materialIndex: 0 }];
 
-        var matWorld = child.matrixWorld.elements.slice();
+        var isInstanced = Boolean(child.isInstancedMesh && child.count > 0);
+        var instanceCount = isInstanced ? Math.min(child.count, 500) : 1;
+        var baseName = typeof child.name === 'string' ? child.name.slice(0, 64) : '';
 
         for (var g = 0; g < groups.length; g++) {
           var grp = groups[g];
           var extracted = extractSubGeometry(geo, grp.start, grp.count);
           if (!extracted) continue;
 
-          totalTris += extracted.triangles;
-          if (totalTris > MAX_TRIS) {
-            abortedTooMany = true;
-            return;
-          }
-          totalVerts += extracted.vertices;
-          if (extracted.colors) hasVertexColors = true;
-
           var chosenMat = matArr[grp.materialIndex || 0] || matArr[0];
-          transferables.push(extracted.positions.buffer);
-          if (extracted.normals) transferables.push(extracted.normals.buffer);
-          if (extracted.uvs) transferables.push(extracted.uvs.buffer);
-          if (extracted.colors) transferables.push(extracted.colors.buffer);
-          if (extracted.indices) transferables.push(extracted.indices.buffer);
+          var baseMatPayload = serializeMat(chosenMat, Boolean(extracted.colors), texRegistry, texList, transferables);
 
-          meshes.push({
-            name: typeof child.name === 'string' ? child.name.slice(0, 64) : '',
-            matrix: matWorld,
-            positions: extracted.positions,
-            normals: extracted.normals,
-            uvs: extracted.uvs,
-            colors: extracted.colors,
-            indices: extracted.indices,
-            material: serializeMat(chosenMat, Boolean(extracted.colors))
-          });
+          for (var instIdx = 0; instIdx < instanceCount; instIdx++) {
+            totalTris += extracted.triangles;
+            if (totalTris > MAX_TRIS) {
+              abortedTooMany = true;
+              return;
+            }
+            totalVerts += extracted.vertices;
+            if (extracted.colors) hasVertexColors = true;
+
+            var matWorld;
+            var itemMat = baseMatPayload;
+            var itemName = baseName;
+
+            if (isInstanced) {
+              child.getMatrixAt(instIdx, tmpInstMat);
+              tmpCombinedMat.multiplyMatrices(child.matrixWorld, tmpInstMat);
+              matWorld = tmpCombinedMat.elements.slice();
+              itemName = (baseName || 'Instance') + '_' + (instIdx + 1);
+              if (child.instanceColor && typeof child.getColorAt === 'function') {
+                child.getColorAt(instIdx, tmpInstCol);
+                itemMat = Object.assign({}, baseMatPayload, { color: tmpInstCol.getHex() });
+              }
+            } else {
+              matWorld = child.matrixWorld.elements.slice();
+            }
+
+            // Clone buffers for extra instances so transferables never alias the same ArrayBuffer
+            var isFirstCopy = instIdx === 0;
+            var posBuf = isFirstCopy ? extracted.positions : extracted.positions.slice();
+            var normBuf = extracted.normals ? (isFirstCopy ? extracted.normals : extracted.normals.slice()) : null;
+            var uvBuf = extracted.uvs ? (isFirstCopy ? extracted.uvs : extracted.uvs.slice()) : null;
+            var colBuf = extracted.colors ? (isFirstCopy ? extracted.colors : extracted.colors.slice()) : null;
+            var idxBuf = extracted.indices ? (isFirstCopy ? extracted.indices : extracted.indices.slice()) : null;
+
+            transferables.push(posBuf.buffer);
+            if (normBuf) transferables.push(normBuf.buffer);
+            if (uvBuf) transferables.push(uvBuf.buffer);
+            if (colBuf) transferables.push(colBuf.buffer);
+            if (idxBuf) transferables.push(idxBuf.buffer);
+
+            meshes.push({
+              name: itemName.slice(0, 64),
+              matrix: matWorld,
+              positions: posBuf,
+              normals: normBuf,
+              uvs: uvBuf,
+              colors: colBuf,
+              indices: idxBuf,
+              material: itemMat,
+              castShadow: Boolean(child.castShadow),
+              receiveShadow: child.receiveShadow !== false
+            });
+          }
         }
       });
 
@@ -334,6 +508,7 @@ const WORKER_RUNNER_BODY = `
           ok: true,
           payload: {
             meshes: meshes,
+            textures: texList,
             stats: {
               meshes: meshes.length,
               vertices: totalVerts,
@@ -447,12 +622,15 @@ export function buildSandboxIframeSrcDoc(): string {
       var w = ensureWorker();
       activeId = msg.id;
       var runId = msg.id;
+      var runTimeout = (typeof msg.timeoutMs === 'number' && msg.timeoutMs >= 500 && msg.timeoutMs <= 20000)
+        ? msg.timeoutMs
+        : ${timeoutMs};
       activeTimer = setTimeout(function () {
         if (activeId === runId) {
           killWorker();
           parent.postMessage({ type: 'RESULT', id: runId, ok: false, error: 'TIMEOUT' }, '*');
         }
-      }, ${timeoutMs});
+      }, runTimeout);
       w.postMessage({ type: 'RUN', id: runId, code: String(msg.code || '') });
       return;
     }
@@ -486,6 +664,47 @@ export function reconstructGroupFromPayload(
   let totalVerts = 0;
   let totalTris = 0;
   let hasVertexColors = false;
+
+  // Rebuild deduplicated procedural CanvasTextures once on the host side
+  const rebuiltTextures = new Map<number, THREE.CanvasTexture>();
+  if (Array.isArray(payload.textures) && typeof document !== 'undefined') {
+    for (const tp of payload.textures) {
+      if (
+        !tp ||
+        typeof tp.id !== 'number' ||
+        !(tp.pixels instanceof Uint8ClampedArray) ||
+        tp.width < 1 ||
+        tp.height < 1 ||
+        tp.pixels.length !== tp.width * tp.height * 4
+      ) {
+        continue;
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = tp.width;
+      canvas.height = tp.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) continue;
+      const imgData = new ImageData(new Uint8ClampedArray(tp.pixels), tp.width, tp.height);
+      ctx.putImageData(imgData, 0, 0);
+      const tex = new THREE.CanvasTexture(canvas);
+      if (tp.isSRGB) tex.colorSpace = THREE.SRGBColorSpace;
+      tex.wrapS =
+        tp.wrapS === THREE.ClampToEdgeWrapping || tp.wrapS === THREE.MirroredRepeatWrapping
+          ? tp.wrapS
+          : THREE.RepeatWrapping;
+      tex.wrapT =
+        tp.wrapT === THREE.ClampToEdgeWrapping || tp.wrapT === THREE.MirroredRepeatWrapping
+          ? tp.wrapT
+          : THREE.RepeatWrapping;
+      tex.repeat.set(
+        Number.isFinite(tp.repeatX) ? tp.repeatX : 1,
+        Number.isFinite(tp.repeatY) ? tp.repeatY : 1
+      );
+      tex.flipY = tp.flipY !== false;
+      tex.needsUpdate = true;
+      rebuiltTextures.set(tp.id, tex);
+    }
+  }
 
   for (const item of payload.meshes) {
     if (!(item.positions instanceof Float32Array) || item.positions.length < 9 || item.positions.length % 3 !== 0) {
@@ -551,6 +770,9 @@ export function reconstructGroupFromPayload(
       vertexColors: itemHasColor,
     };
 
+    const mappedTex =
+      typeof mc.mapTexId === 'number' ? rebuiltTextures.get(mc.mapTexId) ?? null : null;
+
     const commonProps = {
       color: new THREE.Color(typeof mc.color === 'number' ? mc.color : 0xe87a2e),
       opacity: Math.max(0, Math.min(1, Number.isFinite(mc.opacity) ? mc.opacity : 1)),
@@ -561,6 +783,11 @@ export function reconstructGroupFromPayload(
           : THREE.FrontSide,
       wireframe: Boolean(mc.wireframe),
       vertexColors: Boolean(mc.vertexColors) && itemHasColor,
+      depthWrite: mc.depthWrite !== false,
+      polygonOffset: Boolean(mc.polygonOffset),
+      polygonOffsetFactor: Number.isFinite(mc.polygonOffsetFactor) ? mc.polygonOffsetFactor : 0,
+      polygonOffsetUnits: Number.isFinite(mc.polygonOffsetUnits) ? mc.polygonOffsetUnits : 0,
+      ...(mappedTex ? { map: mappedTex } : {}),
     };
 
     let mat: THREE.Material;
@@ -603,6 +830,8 @@ export function reconstructGroupFromPayload(
     }
 
     const mesh = new THREE.Mesh(geo, mat);
+    mesh.castShadow = item.castShadow !== false;
+    mesh.receiveShadow = item.receiveShadow !== false;
     if (typeof item.name === 'string' && item.name) {
       mesh.name = item.name.slice(0, 64);
     }
@@ -767,9 +996,16 @@ export class CodeShapeSandboxClient {
     return this.readyPromise;
   }
 
-  public async run(code: string): Promise<{ id: number; result: SandboxExecutionResult }> {
+  public async run(
+    code: string,
+    options?: { timeoutMs?: number }
+  ): Promise<{ id: number; result: SandboxExecutionResult }> {
     const id = this.nextId++;
     this.latestIssuedId = id;
+    const timeoutMs =
+      options?.timeoutMs && Number.isFinite(options.timeoutMs)
+        ? Math.max(500, Math.min(20000, Math.round(options.timeoutMs)))
+        : SANDBOX_EXECUTION_TIMEOUT_MS;
 
     // Fast path for empty code without bothering Worker
     if (!code.trim()) {
@@ -798,10 +1034,10 @@ export class CodeShapeSandboxClient {
       const timer = window.setTimeout(() => {
         this.pending.delete(id);
         resolve({ ok: false, error: 'TIMEOUT' });
-      }, SANDBOX_EXECUTION_TIMEOUT_MS + 600);
+      }, timeoutMs + 600);
 
       this.pending.set(id, { resolve, timer });
-      this.iframe?.contentWindow?.postMessage({ type: 'RUN', id, code }, '*');
+      this.iframe?.contentWindow?.postMessage({ type: 'RUN', id, code, timeoutMs }, '*');
     });
 
     return { id, result };

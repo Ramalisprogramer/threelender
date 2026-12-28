@@ -8,3 +8,8 @@ coverage/
 !.env.example
 .aistudio/
 public/
+src-tauri/target/
+src-tauri/gen/
+*.exe
+*.msi
+*.dll

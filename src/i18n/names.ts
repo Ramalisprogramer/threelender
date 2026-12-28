@@ -273,7 +273,7 @@ const FULL_NAME_MAP: Record<string, NameMap> = {
   },
 };
 
-const PRIMITIVE_I18N: Record<PrimitiveKind, NameMap> = {
+const PRIMITIVE_I18N: Partial<Record<PrimitiveKind, Partial<NameMap> & { en: string }>> = {
   cube: {
     en: 'Cube', az: 'Kub', tr: 'Küp', ru: 'Куб', de: 'Würfel', fr: 'Cube', es: 'Cubo', it: 'Cubo',
     pt: 'Cubo', nl: 'Kubus', pl: 'Sześcian', uk: 'Куб', zh: '立方体', ja: '立方体', ko: '큐브', ar: 'مكعب',
@@ -327,6 +327,38 @@ const PRIMITIVE_I18N: Record<PrimitiveKind, NameMap> = {
     pt: 'Icosaedro', nl: 'Icosaëder', pl: 'Dwudziestościan', uk: 'Ікосаедр', zh: '二十面体', ja: '正二十面体', ko: '정이십면체', ar: 'عشروني الوجوه',
     kk: 'Икосаэдр', uz: 'Ikosaedr', ka: 'იკოსაედრი', fa: 'بیست‌وجهی', hi: 'आइकोसाहेड्रोन', id: 'Ikosahedron', ms: 'Ikosahedron', vi: 'Hình 20 mặt',
     th: 'ทรงยี่สิบหน้า', sv: 'Ikosaeder', cs: 'Dvacetistěn', ro: 'Icosaedru', hu: 'Ikozaéder', el: 'Εικοσάεδρο',
+  },
+  pyramid: {
+    en: 'Pyramid', az: 'Piramida', tr: 'Piramit', ru: 'Пирамида', de: 'Pyramide', fr: 'Pyramide', es: 'Pirámide', it: 'Piramide',
+    pt: 'Pirâmide', nl: 'Piramide', pl: 'Piramida', uk: 'Піраміда', zh: '金字塔', ja: 'ピラミッド', ko: '피라미드', ar: 'هرم',
+  },
+  prism: {
+    en: 'Prism', az: 'Prizma', tr: 'Prizma', ru: 'Призма', de: 'Prisma', fr: 'Prisme', es: 'Prisma', it: 'Prisma',
+    pt: 'Prisma', nl: 'Prisma', pl: 'Graniastosłup', uk: 'Призма', zh: '三棱柱', ja: '三角柱', ko: '프리즘', ar: 'منشور',
+  },
+  octahedron: {
+    en: 'Octahedron', az: 'Oktaedr', tr: 'Oktahedron', ru: 'Октаэдр', de: 'Oktaeder', fr: 'Octaèdre', es: 'Octaedro', it: 'Ottaedro',
+    pt: 'Octaedro', nl: 'Octaëder', pl: 'Ośmiościan', uk: 'Октаедр', zh: '八面体', ja: '正八面体', ko: '정팔면체', ar: 'ثماني الوجوه',
+  },
+  dodecahedron: {
+    en: 'Dodecahedron', az: 'Dodekaedr', tr: 'Dodekahedron', ru: 'Додекаэдр', de: 'Dodekaeder', fr: 'Dodécaèdre', es: 'Dodecaedro', it: 'Dodecaedro',
+    pt: 'Dodecaedro', nl: 'Dodecaëder', pl: 'Dwunastościan', uk: 'Додекаедр', zh: '十二面体', ja: '正十二面体', ko: '정십이면체', ar: 'اثنا عشري',
+  },
+  wedge: {
+    en: 'Wedge', az: 'Paz (Wedge)', tr: 'Kama (Wedge)', ru: 'Клин (Wedge)', de: 'Keil', fr: 'Cale', es: 'Cuña', it: 'Cuneo',
+    pt: 'Cunha', nl: 'Wig', pl: 'Klin', uk: 'Клин', zh: '楔形', ja: 'くさび', ko: '쐐기', ar: 'إسفين',
+  },
+  tube: {
+    en: 'Tube', az: 'Boru (Tube)', tr: 'Boru (Tube)', ru: 'Труба (Tube)', de: 'Rohr', fr: 'Tube', es: 'Tubo', it: 'Tubo',
+    pt: 'Tubo', nl: 'Buis', pl: 'Rura', uk: 'Труба', zh: '管体', ja: 'チューブ', ko: '튜브', ar: 'أنبوب',
+  },
+  hemisphere: {
+    en: 'Hemisphere', az: 'Yarımkürə', tr: 'Yarımküre', ru: 'Полусфера', de: 'Halbkugel', fr: 'Hémisphère', es: 'Hemisferio', it: 'Emisfero',
+    pt: 'Hemisfério', nl: 'Halve bol', pl: 'Półkula', uk: 'Півсфера', zh: '半球', ja: '半球', ko: '반구', ar: 'نصف كرة',
+  },
+  ring: {
+    en: 'Ring', az: 'Dairəvi Halqa', tr: 'Halka', ru: 'Кольцо', de: 'Ring', fr: 'Anneau', es: 'Anillo', it: 'Anello',
+    pt: 'Anel', nl: 'Ring', pl: 'Pierścień', uk: 'Кільце', zh: '圆环片', ja: 'リング', ko: '링', ar: 'حلقة مسطحة',
   },
   vase: {
     en: 'Vase (Lathe)', az: 'Vaza (Lathe)', tr: 'Vazo (Lathe)', ru: 'Ваза (Lathe)', de: 'Vase (Lathe)', fr: 'Vase (Lathe)', es: 'Jarrón (Lathe)', it: 'Vaso (Lathe)',
@@ -499,6 +531,14 @@ const PRIMITIVE_AZ_TO_KIND: Record<string, PrimitiveKind> = {
   Müstəvi: 'plane',
   Kapsul: 'capsule',
   İkosaedr: 'icosahedron',
+  Piramida: 'pyramid',
+  Prizma: 'prism',
+  Oktaedr: 'octahedron',
+  Dodekaedr: 'dodecahedron',
+  'Paz (Wedge)': 'wedge',
+  'Boru (Tube)': 'tube',
+  'Yarımkürə': 'hemisphere',
+  'Dairəvi Halqa': 'ring',
   'Vaza (Lathe)': 'vase',
   'Dişli Çarx': 'gear',
   'Tağ (Arch)': 'arch',

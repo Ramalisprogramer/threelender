@@ -12,6 +12,7 @@ import {
   Paintbrush,
   RotateCw,
   Scissors,
+  Shapes,
   Sparkles,
   Square,
   Trash2,
@@ -61,6 +62,8 @@ interface ToolShelfProps {
   onSetSculptBrush: (brush: SculptBrushType) => void;
   onSetSculptRadius: (r: number) => void;
   onSetSculptStrength: (s: number) => void;
+  shapesOpen?: boolean;
+  onToggleShapes?: () => void;
   onClosePanel?: () => void;
 }
 
@@ -94,9 +97,11 @@ export const ToolShelf: React.FC<ToolShelfProps> = ({
   onSetSculptBrush,
   onSetSculptRadius,
   onSetSculptStrength,
+  shapesOpen = false,
+  onToggleShapes,
   onClosePanel,
 }) => {
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const toolBtn = (active: boolean, disabled = false) =>
     `flex h-9 w-9 items-center justify-center rounded transition-colors ${
       active
@@ -155,6 +160,27 @@ export const ToolShelf: React.FC<ToolShelfProps> = ({
         >
           <Maximize2 className="h-4 w-4" />
         </button>
+
+        {onToggleShapes && (
+          <>
+            <div className="my-1 w-6 border-t border-[#30343d]" />
+            <button
+              type="button"
+              data-testid="toggle-shapes-btn"
+              aria-label={lang === 'az' ? 'Həndəsi Fiqurlar' : 'Geometric Shapes'}
+              title={
+                lang === 'az'
+                  ? 'Həndəsi Fiqurlar (Səhnəyə dartıb at)'
+                  : 'Geometric Shapes (Drag & Drop onto scene)'
+              }
+              aria-pressed={shapesOpen}
+              onClick={onToggleShapes}
+              className={toolBtn(shapesOpen)}
+            >
+              <Shapes className="h-4 w-4" />
+            </button>
+          </>
+        )}
 
         <div className="my-1 w-6 border-t border-[#30343d]" />
 

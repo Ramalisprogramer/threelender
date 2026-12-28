@@ -23,6 +23,9 @@ import { localizeGeneratedCodeComments } from './i18n/codeComments';
 import { getCodeBuilderStrings } from './i18n/codeBuilderStrings';
 import { getPanelStrings } from './i18n/panelStrings';
 import { getGraphStrings } from './i18n/graphStrings';
+import { getRenderVideoStrings } from './i18n/renderVideoStrings';
+import { getTsImportStrings } from './i18n/tsImportStrings';
+import { getOutlinerGroupStrings } from './i18n/outlinerGroupStrings';
 import type {
   BezierControlPoints,
   KeyframeEasingType,
@@ -50,19 +53,33 @@ import type {
 } from './types/studio';
 import {
   cloneSceneDocument,
+  computeRangeSelection,
   createDefaultModifier,
   createDefaultScene,
+  createObjectGroup,
   createPresetScene,
   createSceneObject,
+  deleteObjectGroup,
   deserializeScene,
   duplicateObject,
   generateId,
+  getGroupMemberObjectIds,
+  getOutermostWhollySelectedGroupIds,
   HistoryManager,
+  type HistoryPushOptions,
+  moveKeyframeToFrame,
   PRIMITIVE_LABELS,
+  pruneEmptyGroups,
+  renameObjectGroup,
   serializeScene,
+  setGroupVisibility,
   STORAGE_KEY,
+  toggleGroupCollapsed,
+  ungroupObjects,
+  upsertCameraKeyframe,
   upsertKeyframe,
 } from './engine/sceneModel';
+import { startThreelenderMcpBridge } from './engine/mcpBridge';
 import {
   applySmoothModifier,
   computeGroundOffsetY,
@@ -70,6 +87,7 @@ import {
   extractUniqueVertices,
   extrudeFaces,
   flipNormals,
+  getPrimitiveBottomOffset,
   insetFaces,
   moveVertexCluster,
   serializeGeometryData,
@@ -88,6 +106,14 @@ import {
   importModelFileWithReport,
   importThreeJsJsonObject,
 } from './engine/exporters';
+import {
+  decodeTlndr,
+  encodeTlndr,
+  TLNDR_EXTENSION,
+  type TlndrEncodeResult,
+  type TlndrOptimizationLevel,
+} from './engine/tlndrFormat';
+import { TlndrExportModal } from './components/TlndrExportModal';
 import {
   inspectC4DFile,
   parseMTLText,
@@ -121,13 +147,30 @@ import {
   type SuperOptimizationProgress,
   type SuperOptimizationResult,
 } from './engine/superOptimizer';
+import { buildSceneAnimationClip } from './engine/animationExport';
+import { CodeShapeSandboxClient } from './engine/codeShapeSandbox';
+import {
+  convertCodeShapeToSceneObjects,
+  disposeObject3DTree,
+} from './engine/codeShapeRunner';
+import {
+  applyExtractedKeyframes,
+  prepareThreeJsTypeScript,
+} from './engine/tsImporter';
+import {
+  renderSequenceToVideo,
+  type VideoRenderOptions,
+  type VideoRenderProgress,
+  type VideoRenderResult,
+} from './engine/videoRenderer';
 import { Viewport3D, type ViewportHandle } from './components/Viewport3D';
 import { TopBar } from './components/TopBar';
 import { ToolShelf } from './components/ToolShelf';
+import { ShapeLibraryPanel, SHAPE_DRAG_MIME } from './components/ShapeLibraryPanel';
 import { InspectorPanel } from './components/InspectorPanel';
-import { TimelineBar } from './components/TimelineBar';
+import { TimelineBar, type TimelineTrackMode } from './components/TimelineBar';
 import { RenderModal, ShortcutsModal, ThreeJSExportModal } from './components/Modals';
-import { OptimizationModal } from './components/OptimizationModal';
+import { OptimizationModal, type SuperModalSettings } from './components/OptimizationModal';
 import { FormatInfoModal } from './components/FormatInfoModal';
 import { ZipImportModal } from './components/ZipImportModal';
 import { ZipExportModal } from './components/ZipExportModal';
@@ -166,9 +209,11 @@ export default function App() {
   const zipInputRef = useRef<HTMLInputElement | null>(null);
   const textureInputRef = useRef<HTMLInputElement | null>(null);
   const hdrInputRef = useRef<HTMLInputElement | null>(null);
+  const skyInputRef = useRef<HTMLInputElement | null>(null);
   const textureTargetIdRef = useRef<string | null>(null);
   const zipAbortRef = useRef<AbortController | null>(null);
   const historyRef = useRef<HistoryManager<SceneDocument>>(new HistoryManager(40));
+  const pendingDragSnapshotRef = useRef<SceneDocument | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const initialSceneRef = useRef<SceneDocument | null>(null);
@@ -176,10 +221,78 @@ export default function App() {
     initialSceneRef.current = loadInitialScene();
   }
   const [sceneDoc, setSceneDoc] = useState<SceneDocument>(() => initialSceneRef.current!);
-  const [selectedId, setSelectedId] = useState<string | null>(() => {
+  const sceneDocRef = useRef<SceneDocument>(sceneDoc);
+  sceneDocRef.current = sceneDoc;
+  const [selectedIdsRaw, setSelectedIds] = useState<string[]>(() => {
     const init = initialSceneRef.current!;
-    return init.objects.length > 1 ? init.objects[1].id : init.objects[0]?.id ?? null;
+    const initial = init.objects.length > 1 ? init.objects[1].id : init.objects[0]?.id ?? null;
+    return initial ? [initial] : [];
   });
+  const selectedIds = useMemo(() => {
+    const existing = new Set(sceneDoc.objects.map((o) => o.id));
+    return selectedIdsRaw.filter((id) => existing.has(id));
+  }, [sceneDoc.objects, selectedIdsRaw]);
+  const selectedId = selectedIds[0] ?? null;
+  const outlinerAnchorIdRef = useRef<string | null>(selectedIds[0] ?? null);
+  const outlinerAnchorGroupIdRef = useRef<string | null>(null);
+  const selectedIdsRef = useRef<string[]>(selectedIds);
+  selectedIdsRef.current = selectedIds;
+  const setSelectedId = useCallback((id: string | null) => {
+    outlinerAnchorIdRef.current = id;
+    outlinerAnchorGroupIdRef.current = null;
+    setSelectedIds(id ? [id] : []);
+  }, []);
+  const handleSelectObject = useCallback(
+    (id: string | null, additive = false, range = false, orderedIds?: string[]) => {
+      if (range && id && orderedIds && orderedIds.length > 0) {
+        const anchorGroup = outlinerAnchorGroupIdRef.current;
+        const anchor = outlinerAnchorIdRef.current ?? selectedIdsRef.current[0] ?? id;
+        const anchorSpanIds = anchorGroup
+          ? getGroupMemberObjectIds(sceneDocRef.current, anchorGroup)
+          : [anchor];
+        const targetIdx = orderedIds.indexOf(id);
+        const anchorIndices = anchorSpanIds
+          .map((aid) => orderedIds.indexOf(aid))
+          .filter((idx) => idx >= 0);
+        if (targetIdx >= 0 && anchorIndices.length > 0) {
+          const start = Math.min(targetIdx, ...anchorIndices);
+          const end = Math.max(targetIdx, ...anchorIndices);
+          const rangeIds = orderedIds.slice(start, end + 1);
+          setSelectedIds((prev) => {
+            if (!additive) return rangeIds;
+            const merged = new Set(prev);
+            for (const rid of rangeIds) merged.add(rid);
+            return Array.from(merged);
+          });
+        } else {
+          setSelectedIds((prev) =>
+            computeRangeSelection(orderedIds, anchor, id, prev, additive)
+          );
+        }
+        if (!outlinerAnchorIdRef.current) outlinerAnchorIdRef.current = anchor;
+        setSelectedFaces([]);
+        setSelectedVertexIndex(null);
+        return;
+      }
+      if (!additive) {
+        outlinerAnchorIdRef.current = id;
+        outlinerAnchorGroupIdRef.current = null;
+        setSelectedIds(id ? [id] : []);
+        setSelectedFaces([]);
+        setSelectedVertexIndex(null);
+        return;
+      }
+      if (!id) return;
+      outlinerAnchorIdRef.current = id;
+      outlinerAnchorGroupIdRef.current = null;
+      setSelectedIds((prev) =>
+        prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+      );
+      setSelectedFaces([]);
+      setSelectedVertexIndex(null);
+    },
+    []
+  );
   const [selectedLightId, setSelectedLightId] = useState<string | null>('light_key');
   const [mode, setMode] = useState<EditorMode>('object');
   const [editSubMode, setEditSubMode] = useState<EditSubMode>('face');
@@ -198,6 +311,10 @@ export default function App() {
 
   const [currentFrame, setCurrentFrame] = useState<number>(1);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const currentFrameRef = useRef<number>(currentFrame);
+  currentFrameRef.current = currentFrame;
+  const isPlayingRef = useRef<boolean>(isPlaying);
+  isPlayingRef.current = isPlaying;
   const portraitMediaQuery = '(max-width: 767px), ((orientation: portrait) and (max-width: 900px))';
   const [isPortraitCompact, setIsPortraitCompact] = useState<boolean>(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return false;
@@ -208,6 +325,7 @@ export default function App() {
     return window.matchMedia(portraitMediaQuery).matches;
   });
   const [graphOpen, setGraphOpen] = useState<boolean>(false);
+  const [timelineTrack, setTimelineTrack] = useState<TimelineTrackMode>('object');
   const [zenMode, setZenMode] = useState<boolean>(false);
   const [toolsOpen, setToolsOpen] = useState<boolean>(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return true;
@@ -243,6 +361,22 @@ export default function App() {
   const [selectedStats, setSelectedStats] = useState<MeshStats | null>(null);
 
   const [renderImageUrl, setRenderImageUrl] = useState<string | null>(null);
+  const [videoRendering, setVideoRendering] = useState<boolean>(false);
+  const [videoProgress, setVideoProgress] = useState<VideoRenderProgress | null>(null);
+  const [videoResult, setVideoResult] = useState<VideoRenderResult | null>(null);
+  const videoAbortRef = useRef<AbortController | null>(null);
+  const videoResultUrlRef = useRef<string | null>(null);
+  useEffect(() => {
+    videoResultUrlRef.current = videoResult?.url ?? null;
+  }, [videoResult]);
+  useEffect(() => {
+    return () => {
+      videoAbortRef.current?.abort();
+      if (videoResultUrlRef.current) {
+        URL.revokeObjectURL(videoResultUrlRef.current);
+      }
+    };
+  }, []);
   const [threeExportOpen, setThreeExportOpen] = useState<boolean>(false);
   const [threeExportMode, setThreeExportMode] = useState<ThreeJsOutputMode>('js');
   const [threeExportScope, setThreeExportScope] = useState<'scene' | 'selected'>('scene');
@@ -261,11 +395,23 @@ export default function App() {
   const [superResult, setSuperResult] = useState<SuperOptimizationResult | null>(null);
   const [superBackupDoc, setSuperBackupDoc] = useState<SceneDocument | null>(null);
   const [superApplied, setSuperApplied] = useState<boolean>(false);
+  const [superSettings, setSuperSettings] = useState<SuperModalSettings>({
+    errorTolerance: 0.02,
+    enableQuantizedMesh: true,
+    enableContourSimplify: true,
+    enableCompactCode: true,
+  });
+  const superSettingsRef = useRef<SuperModalSettings>(superSettings);
+  superSettingsRef.current = superSettings;
   const superTimerRef = useRef<number | null>(null);
   // Additional format modal & HDR state
   const [c4dReport, setC4dReport] = useState<C4DInspectionReport | null>(null);
   const [psdReport, setPsdReport] = useState<ParsedPSDResult | null>(null);
   const [hdrEnvTexture, setHdrEnvTexture] = useState<THREE.DataTexture | null>(null);
+  const [customSkyTexture, setCustomSkyTexture] = useState<THREE.DataTexture | null>(null);
+  const [shapesOpen, setShapesOpen] = useState<boolean>(false);
+  const [draggingShapeKind, setDraggingShapeKind] = useState<PrimitiveKind | null>(null);
+  const [shapeDropPos, setShapeDropPos] = useState<Vec3 | null>(null);
   // ZIP archive import / export state
   const [zipModalOpen, setZipModalOpen] = useState<boolean>(false);
   const [zipPhase, setZipPhase] = useState<'idle' | 'analyzing' | 'ready' | 'importing' | 'done' | 'error'>('idle');
@@ -278,6 +424,7 @@ export default function App() {
   const [zipImportResult, setZipImportResult] = useState<ZipImportExecutionResult | null>(null);
   const [zipExportOpen, setZipExportOpen] = useState<boolean>(false);
   const [zipExporting, setZipExporting] = useState<boolean>(false);
+  const [tlndrExportOpen, setTlndrExportOpen] = useState<boolean>(false);
   const [codeBuilderOpen, setCodeBuilderOpen] = useState<boolean>(false);
   const [isDragOver, setIsDragOver] = useState<boolean>(false);
   const dragDepthRef = useRef<number>(0);
@@ -303,37 +450,92 @@ export default function App() {
     return () => window.clearTimeout(id);
   }, [sceneDoc]);
 
-  const commitScene = useCallback(
-    (updater: (prev: SceneDocument) => SceneDocument, recordHistory = true) => {
-      setSceneDoc((prev) => {
-        if (recordHistory) {
-          historyRef.current.push(cloneSceneDocument(prev));
-          forceHistoryTick((t) => t + 1);
+  // Load .tlndr file passed via OS file association / command line when running inside Tauri desktop app
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+    let cancelled = false;
+    void import('@tauri-apps/api/core')
+      .then(({ invoke }) =>
+        invoke<{ name: string; bytes: number[] } | null>('take_startup_tlndr')
+      )
+      .then(async (payload) => {
+        if (cancelled || !payload || !Array.isArray(payload.bytes) || payload.bytes.length < 12) {
+          return;
         }
-        return updater(prev);
+        const raw = new Uint8Array(payload.bytes);
+        const ab = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+        const decoded = await decodeTlndr(ab);
+        if (cancelled) return;
+        pendingDragSnapshotRef.current = null;
+        historyRef.current.clear();
+        forceHistoryTick((tick) => tick + 1);
+        sceneDocRef.current = decoded.doc;
+        setSceneDoc(decoded.doc);
+        setCurrentFrame(decoded.doc.startFrame);
+        setIsPlaying(false);
+        setSelectedId(decoded.doc.objects[0]?.id ?? null);
+        setMode('object');
+        if (decoded.camera) {
+          const cam = decoded.camera;
+          window.setTimeout(() => {
+            viewportRef.current?.applyCameraState(cam.position, cam.target, cam.fov);
+          }, 80);
+        }
+        const kb = (decoded.stats.compressedBytes / 1024).toFixed(1);
+        showToast(
+          lang === 'az'
+            ? `${payload.name} yükləndi (${decoded.doc.objects.length} obyekt · ${kb} KB)`
+            : `${payload.name} loaded (${decoded.doc.objects.length} objects · ${kb} KB)`
+        );
+      })
+      .catch(() => {
+        // Ignore if not running inside desktop shell or startup file is invalid
       });
+    return () => {
+      cancelled = true;
+    };
+  }, [lang, setSelectedId, showToast]);
+
+  const commitScene = useCallback(
+    (
+      updater: (prev: SceneDocument) => SceneDocument,
+      recordHistory = true,
+      historyOptions?: HistoryPushOptions & { snapshotOverride?: SceneDocument | null }
+    ) => {
+      const prev = sceneDocRef.current;
+      const next = updater(prev);
+      if (next === prev) return;
+      if (recordHistory) {
+        const snapshot = historyOptions?.snapshotOverride ?? cloneSceneDocument(prev);
+        historyRef.current.push(snapshot, historyOptions);
+        forceHistoryTick((t) => t + 1);
+      }
+      sceneDocRef.current = next;
+      setSceneDoc(next);
     },
     []
   );
 
   const handleUndo = useCallback(() => {
-    setSceneDoc((prev) => {
-      const restored = historyRef.current.undo(cloneSceneDocument(prev));
-      if (!restored) return prev;
-      forceHistoryTick((t) => t + 1);
-      showToast(t.toastUndo);
-      return restored;
-    });
+    pendingDragSnapshotRef.current = null;
+    const prev = sceneDocRef.current;
+    const restored = historyRef.current.undo(cloneSceneDocument(prev));
+    if (!restored) return;
+    sceneDocRef.current = restored;
+    setSceneDoc(restored);
+    forceHistoryTick((t) => t + 1);
+    showToast(t.toastUndo);
   }, [showToast, t.toastUndo]);
 
   const handleRedo = useCallback(() => {
-    setSceneDoc((prev) => {
-      const restored = historyRef.current.redo(cloneSceneDocument(prev));
-      if (!restored) return prev;
-      forceHistoryTick((t) => t + 1);
-      showToast(t.toastRedo);
-      return restored;
-    });
+    pendingDragSnapshotRef.current = null;
+    const prev = sceneDocRef.current;
+    const restored = historyRef.current.redo(cloneSceneDocument(prev));
+    if (!restored) return;
+    sceneDocRef.current = restored;
+    setSceneDoc(restored);
+    forceHistoryTick((t) => t + 1);
+    showToast(t.toastRedo);
   }, [showToast, t.toastRedo]);
 
   const handleSetMode = useCallback(
@@ -350,13 +552,20 @@ export default function App() {
     [selectedId, showToast, t.toastSelectObjectFirst]
   );
 
-  const handleAddPrimitive = useCallback(
-    (kind: PrimitiveKind) => {
-      const existingCount = sceneDoc.objects.filter((o) => o.kind === kind).length;
+  const handleAddPrimitiveAt = useCallback(
+    (kind: PrimitiveKind, position?: Vec3) => {
+      const existingCount = sceneDocRef.current.objects.filter((o) => o.kind === kind).length;
       const offset = (existingCount % 5) * 0.45;
+      const defaultY = Number(getPrimitiveBottomOffset(kind).toFixed(3));
+      const finalPos: Vec3 = position
+        ? [position[0], position[1], position[2]]
+        : [offset, defaultY, offset * 0.6];
       const obj = createSceneObject(kind, {
-        name: existingCount > 0 ? `${PRIMITIVE_LABELS[kind]} ${existingCount + 1}` : PRIMITIVE_LABELS[kind],
-        position: [offset, kind === 'plane' ? 0.02 : kind === 'vase' || kind === 'arch' || kind === 'monkey' ? 0 : 0.75, offset * 0.6],
+        name:
+          existingCount > 0
+            ? `${PRIMITIVE_LABELS[kind]} ${existingCount + 1}`
+            : PRIMITIVE_LABELS[kind],
+        position: finalPos,
       });
       commitScene((prev) => ({
         ...prev,
@@ -366,9 +575,18 @@ export default function App() {
       setMode('object');
       setSelectedFaces([]);
       setSelectedVertexIndex(null);
-      showToast(`${localizePrimitive(kind, lang)}${existingCount > 0 ? ` ${existingCount + 1}` : ''} +`);
+      showToast(
+        `${localizePrimitive(kind, lang)}${existingCount > 0 ? ` ${existingCount + 1}` : ''} +`
+      );
     },
-    [commitScene, lang, sceneDoc.objects, showToast]
+    [commitScene, lang, setSelectedId, showToast]
+  );
+
+  const handleAddPrimitive = useCallback(
+    (kind: PrimitiveKind) => {
+      handleAddPrimitiveAt(kind);
+    },
+    [handleAddPrimitiveAt]
   );
 
   const handleAddCodeObjects = useCallback(
@@ -422,20 +640,191 @@ export default function App() {
 
   const handleDeleteObject = useCallback(
     (id: string) => {
-      commitScene((prev) => ({
-        ...prev,
-        objects: prev.objects.filter((o) => o.id !== id),
-      }));
-      if (selectedId === id) {
-        setSelectedId(null);
-        setMode('object');
-        setSelectedFaces([]);
-        setSelectedVertexIndex(null);
-      }
+      commitScene((prev) =>
+        pruneEmptyGroups({
+          ...prev,
+          objects: prev.objects.filter((o) => o.id !== id),
+        })
+      );
+      setSelectedIds((prev) => {
+        const next = prev.filter((item) => item !== id);
+        if (next.length === 0 && prev.length > 0) {
+          setMode('object');
+          setSelectedFaces([]);
+          setSelectedVertexIndex(null);
+        }
+        return next;
+      });
       showToast(t.toastDeleted);
     },
-    [commitScene, selectedId, showToast, t.toastDeleted]
+    [commitScene, showToast, t.toastDeleted]
   );
+
+  const handleDeleteSelected = useCallback(() => {
+    if (selectedIds.length === 0) return;
+    const toRemove = new Set(selectedIds);
+    commitScene((prev) =>
+      pruneEmptyGroups({
+        ...prev,
+        objects: prev.objects.filter((o) => !toRemove.has(o.id)),
+      })
+    );
+    setSelectedIds([]);
+    setMode('object');
+    setSelectedFaces([]);
+    setSelectedVertexIndex(null);
+    showToast(selectedIds.length > 1 ? `${t.toastDeleted} (${selectedIds.length})` : t.toastDeleted);
+  }, [commitScene, selectedIds, showToast, t.toastDeleted]);
+
+  const handleGroupSelected = useCallback(() => {
+    const canWrapGroup =
+      getOutermostWhollySelectedGroupIds(sceneDocRef.current, selectedIds).length > 0;
+    if (selectedIds.length < 2 && !canWrapGroup) return;
+    const gs = getOutlinerGroupStrings(lang);
+    const nextIndex = (sceneDocRef.current.groups?.length ?? 0) + 1;
+    let created = false;
+    commitScene((prev) => {
+      const res = createObjectGroup(prev, selectedIds, `${gs.groupDefaultPrefix} ${nextIndex}`);
+      created = Boolean(res.groupId);
+      return res.doc;
+    });
+    if (created) showToast(gs.groupCreatedToast);
+  }, [commitScene, lang, selectedIds, showToast]);
+
+  const handleUngroupSelected = useCallback(() => {
+    if (selectedIds.length === 0) return;
+    const hasGrouped = sceneDocRef.current.objects.some(
+      (o) => selectedIds.includes(o.id) && Boolean(o.groupId)
+    );
+    if (!hasGrouped) return;
+    commitScene((prev) => ungroupObjects(prev, selectedIds));
+    showToast(getOutlinerGroupStrings(lang).groupUngroupedToast);
+  }, [commitScene, lang, selectedIds, showToast]);
+
+  const handleSelectGroup = useCallback(
+    (groupId: string, additive = false, range = false, orderedIds?: string[]) => {
+      const memberIds = getGroupMemberObjectIds(sceneDocRef.current, groupId);
+      if (memberIds.length === 0) return;
+      setSelectedFaces([]);
+      setSelectedVertexIndex(null);
+
+      if (range && orderedIds && orderedIds.length > 0) {
+        const anchorGroup = outlinerAnchorGroupIdRef.current;
+        const anchorObj = outlinerAnchorIdRef.current ?? selectedIdsRef.current[0] ?? memberIds[0];
+        const anchorSpanIds = anchorGroup
+          ? getGroupMemberObjectIds(sceneDocRef.current, anchorGroup)
+          : [anchorObj];
+        const targetIndices = memberIds
+          .map((mid) => orderedIds.indexOf(mid))
+          .filter((idx) => idx >= 0);
+        const anchorIndices = anchorSpanIds
+          .map((aid) => orderedIds.indexOf(aid))
+          .filter((idx) => idx >= 0);
+
+        if (targetIndices.length > 0 && anchorIndices.length > 0) {
+          const start = Math.min(...anchorIndices, ...targetIndices);
+          const end = Math.max(...anchorIndices, ...targetIndices);
+          const rangeIds = orderedIds.slice(start, end + 1);
+          setSelectedIds((prev) => {
+            if (!additive) return rangeIds;
+            const merged = new Set(prev);
+            for (const rid of rangeIds) merged.add(rid);
+            return Array.from(merged);
+          });
+          return;
+        }
+      }
+
+      outlinerAnchorGroupIdRef.current = groupId;
+      outlinerAnchorIdRef.current = memberIds[0];
+      if (!additive) {
+        setSelectedIds(memberIds);
+        return;
+      }
+      setSelectedIds((prev) => {
+        const prevSet = new Set(prev);
+        const allIncluded = memberIds.every((id) => prevSet.has(id));
+        if (allIncluded) {
+          const removeSet = new Set(memberIds);
+          return prev.filter((id) => !removeSet.has(id));
+        }
+        for (const id of memberIds) prevSet.add(id);
+        return Array.from(prevSet);
+      });
+    },
+    []
+  );
+
+  const handleToggleGroupCollapsed = useCallback(
+    (groupId: string) => {
+      commitScene((prev) => toggleGroupCollapsed(prev, groupId), false);
+    },
+    [commitScene]
+  );
+
+  const handleToggleGroupVisible = useCallback(
+    (groupId: string) => {
+      commitScene((prev) => setGroupVisibility(prev, groupId));
+    },
+    [commitScene]
+  );
+
+  const handleRenameGroup = useCallback(
+    (groupId: string, name: string) => {
+      commitScene((prev) => renameObjectGroup(prev, groupId, name));
+    },
+    [commitScene]
+  );
+
+  const handleUngroupById = useCallback(
+    (groupId: string) => {
+      commitScene((prev) => ungroupObjects(prev, groupId));
+      showToast(getOutlinerGroupStrings(lang).groupUngroupedToast);
+    },
+    [commitScene, lang, showToast]
+  );
+
+  const handleDeleteGroup = useCallback(
+    (groupId: string) => {
+      const memberSet = new Set(getGroupMemberObjectIds(sceneDocRef.current, groupId));
+      commitScene((prev) => deleteObjectGroup(prev, groupId));
+      setSelectedIds((prev) => prev.filter((id) => !memberSet.has(id)));
+      showToast(getOutlinerGroupStrings(lang).groupDeletedToast);
+    },
+    [commitScene, lang, showToast]
+  );
+
+  // Connect dev-only Threelender MCP bridge so external AI/MCP tools can control scene, grouping, and animation
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    return startThreelenderMcpBridge(
+      () => sceneDocRef.current,
+      (updater) => {
+        commitScene((prev) => (typeof updater === 'function' ? updater(prev) : updater));
+      },
+      (ids) => {
+        outlinerAnchorIdRef.current = ids[0] ?? null;
+        setSelectedIds(ids);
+        setSelectedFaces([]);
+        setSelectedVertexIndex(null);
+      },
+      {
+        getTimeline: () => ({
+          currentFrame: currentFrameRef.current,
+          isPlaying: isPlayingRef.current,
+        }),
+        setTimeline: (patch) => {
+          if (typeof patch.currentFrame === 'number') {
+            setCurrentFrame(patch.currentFrame);
+          }
+          if (typeof patch.isPlaying === 'boolean') {
+            setIsPlaying(patch.isPlaying);
+          }
+        },
+        getSelectedIds: () => selectedIdsRef.current,
+      }
+    );
+  }, [commitScene]);
 
   const handleDuplicateObject = useCallback(
     (id: string) => {
@@ -449,11 +838,40 @@ export default function App() {
       setSelectedId(copy.id);
       showToast(`${localizeEntityName(copy.name, lang)}`);
     },
-    [commitScene, lang, sceneDoc.objects, showToast]
+    [commitScene, lang, sceneDoc.objects, setSelectedId, showToast]
   );
+
+  const handleDuplicateSelected = useCallback(() => {
+    if (selectedIds.length === 0) return;
+    if (selectedIds.length === 1) {
+      handleDuplicateObject(selectedIds[0]);
+      return;
+    }
+    const sources = selectedIds
+      .map((id) => sceneDoc.objects.find((o) => o.id === id))
+      .filter((o): o is SceneObjectData => Boolean(o));
+    if (sources.length === 0) return;
+    const copies = sources.map((src) => duplicateObject(src));
+    commitScene((prev) => ({
+      ...prev,
+      objects: [...prev.objects, ...copies],
+    }));
+    setSelectedIds(copies.map((c) => c.id));
+    showToast(`${copies.length}× ${localizeEntityName(copies[0].name, lang)}`);
+  }, [commitScene, handleDuplicateObject, lang, sceneDoc.objects, selectedIds, showToast]);
+
+  const handleObjectTransformStart = useCallback(() => {
+    pendingDragSnapshotRef.current = cloneSceneDocument(sceneDocRef.current);
+  }, []);
+
+  const handleObjectTransformCancel = useCallback(() => {
+    pendingDragSnapshotRef.current = null;
+  }, []);
 
   const handleObjectTransform = useCallback(
     (id: string, position: Vec3, rotation: Vec3, scale: Vec3, commit: boolean) => {
+      const preDrag = commit ? pendingDragSnapshotRef.current : null;
+      if (commit) pendingDragSnapshotRef.current = null;
       commitScene(
         (prev) => ({
           ...prev,
@@ -461,10 +879,110 @@ export default function App() {
             o.id === id ? { ...o, position, rotation, scale } : o
           ),
         }),
-        commit
+        commit,
+        preDrag ? { snapshotOverride: preDrag } : undefined
       );
     },
     [commitScene]
+  );
+
+  const handleObjectsTransform = useCallback(
+    (
+      updates: Array<{ id: string; position: Vec3; rotation: Vec3; scale: Vec3 }>,
+      commit: boolean
+    ) => {
+      if (updates.length === 0) return;
+      const preDrag = commit ? pendingDragSnapshotRef.current : null;
+      if (commit) pendingDragSnapshotRef.current = null;
+      const map = new Map(updates.map((u) => [u.id, u]));
+      commitScene(
+        (prev) => ({
+          ...prev,
+          objects: prev.objects.map((o) => {
+            const u = map.get(o.id);
+            return u ? { ...o, position: u.position, rotation: u.rotation, scale: u.scale } : o;
+          }),
+        }),
+        commit,
+        preDrag ? { snapshotOverride: preDrag } : undefined
+      );
+    },
+    [commitScene]
+  );
+
+  const handleInspectorTransform = useCallback(
+    (id: string, position: Vec3, rotation: Vec3, scale: Vec3) => {
+      if (selectedIds.length <= 1 || !selectedIds.includes(id)) {
+        handleObjectTransform(id, position, rotation, scale, true);
+        return;
+      }
+      const prevObjects = sceneDocRef.current.objects;
+      const anchor = prevObjects.find((o) => o.id === id);
+      if (!anchor) return;
+
+      const anchorPos0 = new THREE.Vector3(...anchor.position);
+      const anchorPos1 = new THREE.Vector3(...position);
+      const deltaPos = anchorPos1.clone().sub(anchorPos0);
+      const posChanged = deltaPos.lengthSq() > 1e-10;
+
+      const anchorQuat0 = new THREE.Quaternion().setFromEuler(
+        new THREE.Euler(anchor.rotation[0], anchor.rotation[1], anchor.rotation[2], 'XYZ')
+      );
+      const anchorQuat1 = new THREE.Quaternion().setFromEuler(
+        new THREE.Euler(rotation[0], rotation[1], rotation[2], 'XYZ')
+      );
+      const deltaQuat = anchorQuat1.clone().multiply(anchorQuat0.clone().invert());
+      const rotChanged = Math.abs(anchorQuat1.angleTo(anchorQuat0)) > 1e-6;
+
+      const ratio = new THREE.Vector3(
+        Math.abs(anchor.scale[0]) > 1e-6 ? scale[0] / anchor.scale[0] : 1,
+        Math.abs(anchor.scale[1]) > 1e-6 ? scale[1] / anchor.scale[1] : 1,
+        Math.abs(anchor.scale[2]) > 1e-6 ? scale[2] / anchor.scale[2] : 1
+      );
+      const scaleChanged =
+        Math.abs(ratio.x - 1) > 1e-6 ||
+        Math.abs(ratio.y - 1) > 1e-6 ||
+        Math.abs(ratio.z - 1) > 1e-6;
+
+      const selectedSet = new Set(selectedIds);
+      const updates: Array<{ id: string; position: Vec3; rotation: Vec3; scale: Vec3 }> = [
+        { id, position, rotation, scale },
+      ];
+
+      for (const obj of prevObjects) {
+        if (obj.id === id || !selectedSet.has(obj.id)) continue;
+        const p = new THREE.Vector3(...obj.position);
+        const q = new THREE.Quaternion().setFromEuler(
+          new THREE.Euler(obj.rotation[0], obj.rotation[1], obj.rotation[2], 'XYZ')
+        );
+        const s = new THREE.Vector3(...obj.scale);
+
+        if (posChanged) {
+          p.add(deltaPos);
+        }
+        if (rotChanged) {
+          const off = p.clone().sub(anchorPos0).applyQuaternion(deltaQuat);
+          p.copy(anchorPos0).add(off);
+          q.premultiply(deltaQuat);
+        }
+        if (scaleChanged) {
+          const off = p.clone().sub(anchorPos0).multiply(ratio);
+          p.copy(anchorPos0).add(off);
+          s.multiply(ratio);
+        }
+
+        const e = new THREE.Euler().setFromQuaternion(q, 'XYZ');
+        updates.push({
+          id: obj.id,
+          position: [p.x, p.y, p.z],
+          rotation: [e.x, e.y, e.z],
+          scale: [s.x, s.y, s.z],
+        });
+      }
+
+      handleObjectsTransform(updates, true);
+    },
+    [handleObjectTransform, handleObjectsTransform, selectedIds]
   );
 
   const handleResetTransform = useCallback(
@@ -494,6 +1012,7 @@ export default function App() {
 
   const handleUpdateMaterial = useCallback(
     (id: string, patch: Partial<MaterialConfig>) => {
+      const keys = Object.keys(patch);
       commitScene(
         (prev) => ({
           ...prev,
@@ -501,7 +1020,8 @@ export default function App() {
             o.id === id ? { ...o, material: { ...o.material, ...patch } } : o
           ),
         }),
-        false
+        true,
+        keys.length === 1 ? { coalesceKey: `mat:${id}:${keys[0]}` } : undefined
       );
     },
     [commitScene]
@@ -523,6 +1043,7 @@ export default function App() {
 
   const handleUpdateModifier = useCallback(
     (objId: string, modId: string, patch: Partial<ModifierConfig>) => {
+      const keys = Object.keys(patch);
       commitScene(
         (prev) => ({
           ...prev,
@@ -535,7 +1056,10 @@ export default function App() {
               : o
           ),
         }),
-        false
+        true,
+        keys.length === 1 && keys[0] !== 'enabled'
+          ? { coalesceKey: `mod:${objId}:${modId}:${keys[0]}` }
+          : undefined
       );
     },
     [commitScene]
@@ -721,55 +1245,114 @@ export default function App() {
 
   // Timeline keyframes
   const handleAddKeyframe = useCallback(() => {
-    if (!selectedId) return;
-    const obj = sceneDoc.objects.find((o) => o.id === selectedId);
-    if (!obj) return;
-    const live = viewportRef.current?.getLiveObjectTransform(selectedId);
-    const pos = live?.position ?? obj.position;
-    const rot = live?.rotation ?? obj.rotation;
-    const sc = live?.scale ?? obj.scale;
+    if (selectedIds.length === 0) return;
+    const roundedFrame = Math.round(currentFrame);
+    const idSet = new Set(selectedIds);
+    const updates = new Map<string, { pos: Vec3; rot: Vec3; sc: Vec3 }>();
+    let updatedCount = 0;
+    let addedCount = 0;
+    const currentObjects = sceneDocRef.current.objects;
+    for (const id of selectedIds) {
+      const obj = currentObjects.find((o) => o.id === id);
+      if (!obj) continue;
+      if (obj.keyframes.some((k) => k.frame === roundedFrame)) updatedCount += 1;
+      else addedCount += 1;
+      const live = viewportRef.current?.getLiveObjectTransform(id);
+      updates.set(id, {
+        pos: live?.position ?? obj.position,
+        rot: live?.rotation ?? obj.rotation,
+        sc: live?.scale ?? obj.scale,
+      });
+    }
+    if (updates.size === 0) return;
     commitScene((prev) => ({
       ...prev,
-      objects: prev.objects.map((o) =>
-        o.id === selectedId
-          ? {
-              ...o,
-              position: pos,
-              rotation: rot,
-              scale: sc,
-              keyframes: upsertKeyframe(o.keyframes, currentFrame, pos, rot, sc),
-            }
-          : o
-      ),
+      objects: prev.objects.map((o) => {
+        if (!idSet.has(o.id)) return o;
+        const u = updates.get(o.id);
+        if (!u) return o;
+        return {
+          ...o,
+          position: u.pos,
+          rotation: u.rot,
+          scale: u.sc,
+          keyframes: upsertKeyframe(o.keyframes, roundedFrame, u.pos, u.rot, u.sc),
+        };
+      }),
     }));
-    showToast(`${t.toastKeyframeAdded} ${currentFrame}`);
-  }, [commitScene, currentFrame, sceneDoc.objects, selectedId, showToast, t.toastKeyframeAdded]);
+    const suffix = updates.size > 1 ? ` (${updates.size})` : '';
+    const isPureUpdate = updatedCount > 0 && addedCount === 0;
+    showToast(
+      isPureUpdate
+        ? `${getGraphStrings(lang).toastKeyframeUpdated} ${roundedFrame}${suffix}`
+        : `${t.toastKeyframeAdded} ${roundedFrame}${suffix}`
+    );
+  }, [commitScene, currentFrame, lang, selectedIds, showToast, t.toastKeyframeAdded]);
 
   const handleRemoveKeyframe = useCallback(() => {
-    if (!selectedId) return;
+    if (selectedIds.length === 0) return;
+    const idSet = new Set(selectedIds);
+    const roundedFrame = Math.round(currentFrame);
     commitScene((prev) => ({
       ...prev,
       objects: prev.objects.map((o) =>
-        o.id === selectedId
+        idSet.has(o.id)
           ? {
               ...o,
-              keyframes: o.keyframes.filter((k) => k.frame !== Math.round(currentFrame)),
+              keyframes: o.keyframes.filter((k) => k.frame !== roundedFrame),
             }
           : o
       ),
     }));
-    showToast(`${t.toastKeyframeRemoved} ${currentFrame}`);
-  }, [commitScene, currentFrame, selectedId, showToast, t.toastKeyframeRemoved]);
+    const suffix = selectedIds.length > 1 ? ` (${selectedIds.length})` : '';
+    showToast(`${t.toastKeyframeRemoved} ${roundedFrame}${suffix}`);
+  }, [commitScene, currentFrame, selectedIds, showToast, t.toastKeyframeRemoved]);
+
+  const handleMoveKeyframe = useCallback(
+    (fromFrame: number, toFrame: number) => {
+      if (selectedIds.length === 0 || Math.round(fromFrame) === Math.round(toFrame)) return;
+      const idSet = new Set(selectedIds);
+      const target = Math.round(toFrame);
+      commitScene((prev) => ({
+        ...prev,
+        objects: prev.objects.map((o) =>
+          idSet.has(o.id)
+            ? {
+                ...o,
+                keyframes: moveKeyframeToFrame(o.keyframes, fromFrame, target),
+              }
+            : o
+        ),
+      }));
+      const suffix = selectedIds.length > 1 ? ` (${selectedIds.length})` : '';
+      showToast(`${getGraphStrings(lang).toastKeyframeMoved} ${target}${suffix}`);
+    },
+    [commitScene, lang, selectedIds, showToast]
+  );
+
+  const handleMoveCameraKeyframe = useCallback(
+    (fromFrame: number, toFrame: number) => {
+      if (Math.round(fromFrame) === Math.round(toFrame)) return;
+      const target = Math.round(toFrame);
+      commitScene((prev) => ({
+        ...prev,
+        cameraKeyframes: moveKeyframeToFrame(prev.cameraKeyframes ?? [], fromFrame, target),
+      }));
+      showToast(`${getGraphStrings(lang).toastKeyframeMoved} ${target}`);
+    },
+    [commitScene, lang, showToast]
+  );
 
   const handleUpdateSegmentEasing = useCallback(
     (fromFrame: number, easing: KeyframeEasingType, bezier?: BezierControlPoints) => {
-      if (!selectedId) return;
+      if (selectedIds.length === 0) return;
+      const idSet = new Set(selectedIds);
       const targetFrame = Math.round(fromFrame);
       commitScene(
         (prev) => ({
           ...prev,
           objects: prev.objects.map((o) => {
-            if (o.id !== selectedId) return o;
+            if (!idSet.has(o.id)) return o;
             return {
               ...o,
               keyframes: o.keyframes.map((k) => {
@@ -785,19 +1368,23 @@ export default function App() {
             };
           }),
         }),
-        easing !== 'custom'
+        true,
+        easing === 'custom' && bezier
+          ? { coalesceKey: `kf-bezier:${selectedIds.join(',')}:${targetFrame}` }
+          : undefined
       );
     },
-    [commitScene, selectedId]
+    [commitScene, selectedIds]
   );
 
   const handleApplyEasingToAll = useCallback(
     (easing: KeyframeEasingType, bezier?: BezierControlPoints) => {
-      if (!selectedId) return;
+      if (selectedIds.length === 0) return;
+      const idSet = new Set(selectedIds);
       commitScene((prev) => ({
         ...prev,
         objects: prev.objects.map((o) => {
-          if (o.id !== selectedId) return o;
+          if (!idSet.has(o.id)) return o;
           return {
             ...o,
             keyframes: o.keyframes.map((k) => {
@@ -814,15 +1401,93 @@ export default function App() {
       }));
       showToast(getGraphStrings(lang).toastEasingAppliedAll);
     },
-    [commitScene, lang, selectedId, showToast]
+    [commitScene, lang, selectedIds, showToast]
+  );
+
+  // Camera keyframes
+  const handleAddCameraKeyframe = useCallback(() => {
+    const cam = viewportRef.current?.getLiveCameraState();
+    if (!cam) return;
+    const roundedFrame = Math.round(currentFrame);
+    const isUpdate = (sceneDoc.cameraKeyframes ?? []).some((k) => k.frame === roundedFrame);
+    commitScene((prev) => ({
+      ...prev,
+      cameraKeyframes: upsertCameraKeyframe(
+        prev.cameraKeyframes,
+        roundedFrame,
+        cam.position,
+        cam.target,
+        cam.fov
+      ),
+    }));
+    const vs = getRenderVideoStrings(lang);
+    showToast(
+      isUpdate ? `${vs.cameraKfUpdated} ${roundedFrame}` : `${vs.cameraKfAdded} ${roundedFrame}`
+    );
+  }, [commitScene, currentFrame, lang, sceneDoc.cameraKeyframes, showToast]);
+
+  const handleRemoveCameraKeyframe = useCallback(() => {
+    const roundedFrame = Math.round(currentFrame);
+    commitScene((prev) => ({
+      ...prev,
+      cameraKeyframes: (prev.cameraKeyframes ?? []).filter((k) => k.frame !== roundedFrame),
+    }));
+    showToast(`${getRenderVideoStrings(lang).cameraKfRemoved} ${roundedFrame}`);
+  }, [commitScene, currentFrame, lang, showToast]);
+
+  const handleUpdateCameraSegmentEasing = useCallback(
+    (fromFrame: number, easing: KeyframeEasingType, bezier?: BezierControlPoints) => {
+      const targetFrame = Math.round(fromFrame);
+      commitScene(
+        (prev) => ({
+          ...prev,
+          cameraKeyframes: (prev.cameraKeyframes ?? []).map((k) => {
+            if (k.frame !== targetFrame) return k;
+            const next = { ...k, easing };
+            if (bezier && easing === 'custom') {
+              next.bezier = [...bezier] as BezierControlPoints;
+            } else if (easing !== 'custom') {
+              delete next.bezier;
+            }
+            return next;
+          }),
+        }),
+        true,
+        easing === 'custom' && bezier
+          ? { coalesceKey: `cam-kf-bezier:${targetFrame}` }
+          : undefined
+      );
+    },
+    [commitScene]
+  );
+
+  const handleApplyCameraEasingToAll = useCallback(
+    (easing: KeyframeEasingType, bezier?: BezierControlPoints) => {
+      commitScene((prev) => ({
+        ...prev,
+        cameraKeyframes: (prev.cameraKeyframes ?? []).map((k) => {
+          const next = { ...k, easing };
+          if (bezier && easing === 'custom') {
+            next.bezier = [...bezier] as BezierControlPoints;
+          } else if (easing !== 'custom') {
+            delete next.bezier;
+          }
+          return next;
+        }),
+      }));
+      showToast(getGraphStrings(lang).toastEasingAppliedAll);
+    },
+    [commitScene, lang, showToast]
   );
 
   // Preset & File IO
   const handleLoadPreset = useCallback(
     (preset: ScenePresetId) => {
       const next = createPresetScene(preset);
+      pendingDragSnapshotRef.current = null;
       historyRef.current.clear();
       forceHistoryTick((t) => t + 1);
+      sceneDocRef.current = next;
       setSceneDoc(next);
       setSelectedId(next.objects.length > 1 ? next.objects[1].id : next.objects[0]?.id ?? null);
       setMode('object');
@@ -853,6 +1518,114 @@ export default function App() {
     };
   }, [hdrEnvTexture]);
 
+  useEffect(() => {
+    return () => {
+      customSkyTexture?.dispose();
+    };
+  }, [customSkyTexture]);
+
+  const handleLoadCustomSkyFile = useCallback(
+    async (file: File) => {
+      try {
+        const lower = file.name.toLowerCase();
+        if (lower.endsWith('.hdr')) {
+          const buf = await file.arrayBuffer();
+          const res = parseHDRBuffer(buf);
+          setCustomSkyTexture((prev) => {
+            prev?.dispose();
+            return res.texture;
+          });
+          commitScene(
+            (prev) => ({
+              ...prev,
+              world: {
+                ...prev.world,
+                skyEnabled: true,
+                skyMode: 'custom_image',
+                skyPreset: 'custom_image',
+                skyImageName: file.name,
+                skyImageDataUrl: undefined,
+              },
+            }),
+            true
+          );
+          showToast(
+            `${lang === 'az' ? 'Özəl səma yükləndi' : 'Custom sky loaded'}: ${file.name} (${res.width}×${res.height})`
+          );
+          return;
+        }
+
+        const info = await readImageTextureFile(file);
+        // Resize very wide sky panoramas to max 2048px width so localStorage & WebGL stay responsive
+        let finalDataUrl = info.dataUrl;
+        if (info.width > 2048 || info.height > 1024) {
+          const img = new Image();
+          await new Promise<void>((resolve, reject) => {
+            img.onload = () => resolve();
+            img.onerror = () => reject(new Error('Image load failed'));
+            img.src = info.dataUrl;
+          });
+          const scale = Math.min(2048 / img.width, 1024 / img.height, 1);
+          const cw = Math.max(1, Math.round(img.width * scale));
+          const ch = Math.max(1, Math.round(img.height * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = cw;
+          canvas.height = ch;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(img, 0, 0, cw, ch);
+            finalDataUrl = canvas.toDataURL('image/jpeg', 0.88);
+          }
+        }
+        setCustomSkyTexture((prev) => {
+          prev?.dispose();
+          return null;
+        });
+        commitScene(
+          (prev) => ({
+            ...prev,
+            world: {
+              ...prev.world,
+              skyEnabled: true,
+              skyMode: 'custom_image',
+              skyPreset: 'custom_image',
+              skyImageDataUrl: finalDataUrl,
+              skyImageName: info.name,
+            },
+          }),
+          true
+        );
+        showToast(
+          `${lang === 'az' ? 'Özəl səma yükləndi' : 'Custom sky loaded'}: ${info.name} (${info.width}×${info.height})`
+        );
+      } catch {
+        showToast(lang === 'az' ? 'Səma faylı yüklənə bilmədi' : 'Failed to load custom sky image');
+      }
+    },
+    [commitScene, lang, showToast]
+  );
+
+  const handleClearCustomSky = useCallback(() => {
+    setCustomSkyTexture((prev) => {
+      prev?.dispose();
+      return null;
+    });
+    commitScene(
+      (prev) => ({
+        ...prev,
+        world: {
+          ...prev.world,
+          skyMode: 'preset',
+          skyPreset: 'clear_day',
+          skyImageDataUrl: undefined,
+          skyImageName: undefined,
+        },
+      }),
+      true
+    );
+    showToast(lang === 'az' ? 'Özəl səma sıfırlandı' : 'Custom sky cleared');
+  }, [commitScene, lang, showToast]);
+
   const handleLoadHDRFile = useCallback(
     async (file: File) => {
       try {
@@ -867,7 +1640,7 @@ export default function App() {
             ...prev,
             world: { ...prev.world, envMapName: file.name },
           }),
-          false
+          true
         );
         showToast(`${t.toastHdrLoaded}: ${file.name} (${res.width}×${res.height})`);
       } catch {
@@ -936,7 +1709,35 @@ export default function App() {
         }
         const lower = file.name.toLowerCase();
         const baseName =
-          file.name.replace(/(\.three)?\.[^.]+$/i, '') || 'Imported Model';
+          file.name.replace(/(\.(?:three|super|opt))?\.[^.]+$/i, '') || 'Imported Model';
+
+        // Native Threelender ultra-optimized lossless binary scene (.tlndr)
+        if (lower.endsWith(TLNDR_EXTENSION)) {
+          const buf = await file.arrayBuffer();
+          const decoded = await decodeTlndr(buf);
+          pendingDragSnapshotRef.current = null;
+          historyRef.current.clear();
+          forceHistoryTick((t) => t + 1);
+          sceneDocRef.current = decoded.doc;
+          setSceneDoc(decoded.doc);
+          setCurrentFrame(decoded.doc.startFrame);
+          setIsPlaying(false);
+          setSelectedId(decoded.doc.objects[0]?.id ?? null);
+          setMode('object');
+          if (decoded.camera) {
+            const cam = decoded.camera;
+            window.setTimeout(() => {
+              viewportRef.current?.applyCameraState(cam.position, cam.target, cam.fov);
+            }, 40);
+          }
+          const kb = (decoded.stats.compressedBytes / 1024).toFixed(1);
+          showToast(
+            lang === 'az'
+              ? `${decoded.doc.name}.tlndr yükləndi (${decoded.doc.objects.length} obyekt · ${kb} KB)`
+              : `${decoded.doc.name}.tlndr loaded (${decoded.doc.objects.length} objects · ${kb} KB)`
+          );
+          return;
+        }
 
         // ZIP archive — open interactive archive inspector & selective importer
         if (lower.endsWith('.zip')) {
@@ -1016,6 +1817,68 @@ export default function App() {
           return;
         }
 
+        // TypeScript Three.js module/script (.ts) -> strip TS safely & run in isolated sandbox
+        if (lower.endsWith('.ts')) {
+          const tsStrings = getTsImportStrings(lang);
+          const source = await file.text();
+          const prepared = prepareThreeJsTypeScript(source);
+          const sandbox = new CodeShapeSandboxClient();
+          try {
+            const { result } = await sandbox.run(prepared.code, { timeoutMs: 12000 });
+            if (!result.ok || !result.root) {
+              showToast(
+                `${tsStrings.toastTsImportError}${result.error ? `: ${result.error}` : ''}`
+              );
+              return;
+            }
+            const converted = convertCodeShapeToSceneObjects(result.root, baseName, {
+              normalizeSize: false,
+              maxSeparateMeshes: Math.max(512, prepared.keyframes.length + 256),
+              preserveTransforms: true,
+            });
+            disposeObject3DTree(result.root);
+            if (converted.length === 0) {
+              showToast(tsStrings.toastTsImportError);
+              return;
+            }
+            const withKeyframes = applyExtractedKeyframes(converted, prepared.keyframes);
+            const hasAnim =
+              withKeyframes.some((o) => o.keyframes.length > 0) ||
+              prepared.cameraKeyframes.length > 0;
+            let maxFrame = 0;
+            for (const o of withKeyframes) {
+              for (const k of o.keyframes) {
+                if (k.frame > maxFrame) maxFrame = k.frame;
+              }
+            }
+            for (const ck of prepared.cameraKeyframes) {
+              if (ck.frame > maxFrame) maxFrame = ck.frame;
+            }
+            commitScene((prev) => ({
+              ...prev,
+              objects: [...prev.objects, ...withKeyframes],
+              ...(prepared.skyPatch ? { world: { ...prev.world, ...prepared.skyPatch } } : {}),
+              ...(prepared.fps ? { fps: prepared.fps } : {}),
+              ...(maxFrame > prev.endFrame ? { endFrame: maxFrame } : {}),
+              ...(prepared.cameraKeyframes.length > 0
+                ? { cameraKeyframes: prepared.cameraKeyframes }
+                : {}),
+            }));
+            setSelectedId(withKeyframes[0].id);
+            setMode('object');
+            showToast(
+              `${baseName}: ${tsStrings.toastTsImported} (${withKeyframes.length} ${t.meshUnit}${
+                hasAnim ? ` · ${tsStrings.toastTsAnimatedSuffix}` : ''
+              })`
+            );
+          } catch {
+            showToast(tsStrings.toastTsImportError);
+          } finally {
+            sandbox.dispose();
+          }
+          return;
+        }
+
         if (lower.endsWith('.json')) {
           const text = await file.text();
           let rawJson: unknown;
@@ -1036,9 +1899,14 @@ export default function App() {
               showToast(t.toastThreeJsonEmpty);
               return;
             }
+            const tlMeta = (
+              (rawJson as { object?: { userData?: { threelender?: { sky?: Partial<WorldSettings> } } } })
+                ?.object?.userData?.threelender
+            );
             commitScene((prev) => ({
               ...prev,
               objects: [...prev.objects, ...converted],
+              ...(tlMeta?.sky ? { world: { ...prev.world, ...tlMeta.sky } } : {}),
             }));
             setSelectedId(converted[0].id);
             setMode('object');
@@ -1054,7 +1922,10 @@ export default function App() {
             showToast(t.toastProjectLoadError);
             return;
           }
+          pendingDragSnapshotRef.current = null;
           historyRef.current.clear();
+          forceHistoryTick((t) => t + 1);
+          sceneDocRef.current = parsed;
           setSceneDoc(parsed);
           setSelectedId(parsed.objects[0]?.id ?? null);
           setMode('object');
@@ -1202,7 +2073,7 @@ export default function App() {
         });
         commitScene(
           (prev) => ({ ...prev, world: { ...prev.world, envMapName: entry.fileName } }),
-          false
+          true
         );
         showToast(`${t.toastZipHdrLoaded}: ${entry.fileName}`);
       } catch {
@@ -1266,12 +2137,24 @@ export default function App() {
       return;
     }
     try {
-      await exportSceneToGLB(group, `${getLocalizedFileStem(sceneDoc.name, lang)}.glb`);
+      const liveCam = viewportRef.current?.getLiveCameraState() ?? undefined;
+      const clip = buildSceneAnimationClip(
+        sceneDoc.objects,
+        sceneDoc.fps,
+        'Threelender_Animation',
+        sceneDoc.cameraKeyframes
+      );
+      await exportSceneToGLB(
+        group,
+        `${getLocalizedFileStem(sceneDoc.name, lang)}.glb`,
+        clip ? [clip] : [],
+        { camera: liveCam, cameraKeyframes: sceneDoc.cameraKeyframes }
+      );
       showToast(t.toastGlbExported);
     } catch {
       showToast(t.toastGlbExportError);
     }
-  }, [lang, sceneDoc.name, showToast, t.toastGlbExportError, t.toastGlbExported, t.toastNoVisibleObjects]);
+  }, [lang, sceneDoc.cameraKeyframes, sceneDoc.fps, sceneDoc.name, sceneDoc.objects, showToast, t.toastGlbExportError, t.toastGlbExported, t.toastNoVisibleObjects]);
 
   const handleExportOBJ = useCallback(() => {
     const group = viewportRef.current?.getExportScene();
@@ -1341,7 +2224,33 @@ export default function App() {
     showToast(t.toastJsonSaved);
   }, [lang, sceneDoc, showToast, t.toastJsonSaved]);
 
+  const handleExportTlndr = useCallback(() => {
+    setTlndrExportOpen(true);
+  }, []);
+
+  const handleConfirmExportTlndr = useCallback(
+    (result: TlndrEncodeResult, fileNameStem: string, level: TlndrOptimizationLevel) => {
+      const base = resolveExportStem(fileNameStem, sceneDoc.name, lang);
+      const fname = `${base}${TLNDR_EXTENSION}`;
+      exportBinaryFile(result.buffer, fname, 'application/x-threelender');
+      const kb = (result.stats.compressedBytes / 1024).toFixed(1);
+      const rawJsonBytes = new TextEncoder().encode(serializeScene(sceneDoc)).byteLength;
+      const savedPct =
+        rawJsonBytes > 0
+          ? Math.max(0, Math.round(((rawJsonBytes - result.stats.compressedBytes) / rawJsonBytes) * 100))
+          : 0;
+      setTlndrExportOpen(false);
+      showToast(
+        lang === 'az'
+          ? `${fname} (${level}) ixrac edildi (${kb} KB · -${savedPct}%)`
+          : `${fname} (${level}) exported (${kb} KB · -${savedPct}%)`
+      );
+    },
+    [lang, sceneDoc, showToast]
+  );
+
   const handleRenderPreview = useCallback(() => {
+    setIsPlaying(false);
     const url = viewportRef.current?.capturePNG(2);
     if (!url) {
       showToast(t.toastRenderFailed);
@@ -1349,6 +2258,99 @@ export default function App() {
     }
     setRenderImageUrl(url);
   }, [showToast, t.toastRenderFailed]);
+
+  const handleClearVideoResult = useCallback(() => {
+    setVideoResult((prev) => {
+      if (prev?.url) URL.revokeObjectURL(prev.url);
+      return null;
+    });
+  }, []);
+
+  const handleCancelVideoRender = useCallback(() => {
+    videoAbortRef.current?.abort();
+  }, []);
+
+  const handleCloseRenderModal = useCallback(() => {
+    videoAbortRef.current?.abort();
+    handleClearVideoResult();
+    setVideoRendering(false);
+    setVideoProgress(null);
+    setRenderImageUrl(null);
+  }, [handleClearVideoResult]);
+
+  const handleStartVideoRender = useCallback(
+    async (options: VideoRenderOptions) => {
+      const vp = viewportRef.current;
+      if (!vp) return;
+      const vs = getRenderVideoStrings(lang);
+
+      setIsPlaying(false);
+      handleClearVideoResult();
+      const session = vp.beginVideoRenderSession(
+        options.width,
+        options.height,
+        options.includeGrid
+      );
+      if (!session) {
+        showToast(vs.videoFailedToast);
+        return;
+      }
+
+      const controller = new AbortController();
+      videoAbortRef.current = controller;
+      setVideoRendering(true);
+      setVideoProgress({
+        frame: options.startFrame,
+        rendered: 0,
+        total: Math.max(1, options.endFrame - options.startFrame + 1),
+        pct: 0,
+      });
+
+      try {
+        const result = await renderSequenceToVideo(
+          options,
+          (frame, canvas, idx, total) => {
+            session.drawFrame(frame, canvas, idx, total, options.cameraMode);
+          },
+          (p) => setVideoProgress(p),
+          controller.signal,
+          () => session.end()
+        );
+        setVideoResult(result);
+        showToast(vs.videoRenderedToast);
+      } catch (err) {
+        session.end();
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          showToast(vs.videoCancelledToast);
+        } else {
+          showToast(vs.videoFailedToast);
+        }
+      } finally {
+        videoAbortRef.current = null;
+        setVideoRendering(false);
+      }
+    },
+    [handleClearVideoResult, lang, showToast]
+  );
+
+  const handleDownloadVideo = useCallback(
+    (customName?: string) => {
+      if (!videoResult) return;
+      const stem = resolveExportStem(
+        customName,
+        `${localizeEntityName(sceneDoc.name, lang)}-video`,
+        lang
+      );
+      const a = document.createElement('a');
+      a.href = videoResult.url;
+      a.download = `${stem}.${videoResult.extension}`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      showToast(getRenderVideoStrings(lang).videoDownloadedToast);
+    },
+    [lang, sceneDoc.name, showToast, videoResult]
+  );
 
   const threeExportPayload = useMemo(() => {
     if (!threeExportOpen) {
@@ -1359,8 +2361,8 @@ export default function App() {
       };
     }
     const targets =
-      threeExportScope === 'selected' && selectedId
-        ? sceneDoc.objects.filter((o) => o.id === selectedId)
+      threeExportScope === 'selected' && selectedIds.length > 0
+        ? sceneDoc.objects.filter((o) => selectedIds.includes(o.id))
         : sceneDoc.objects.filter((o) => o.visible);
 
     const entries: ThreeJsExportEntry[] = [];
@@ -1392,6 +2394,8 @@ export default function App() {
       threeExportScope === 'selected' && targets[0] ? targets[0].name : sceneDoc.name;
     const exportName = localizeEntityName(rawExportName, lang);
 
+    const liveCamera = viewportRef.current?.getLiveCameraState() ?? undefined;
+
     if (threeExportUseMathOptimize) {
       const optRes = optimizeScene(
         entries,
@@ -1402,7 +2406,12 @@ export default function App() {
           includeKeyframes: threeExportIncludeKeyframes,
         },
         sceneDoc.lights,
-        sceneDoc.world
+        sceneDoc.world,
+        {
+          camera: liveCamera,
+          cameraKeyframes: sceneDoc.cameraKeyframes,
+          fps: sceneDoc.fps,
+        }
       );
       const rawContent =
         threeExportMode === 'json'
@@ -1427,8 +2436,12 @@ export default function App() {
       threeExportMode === 'json'
         ? generateThreeJsJSON(entries, exportName, {
             includeLightsAndWorld: threeExportIncludeLights,
+            includeKeyframes: threeExportIncludeKeyframes,
+            fps: sceneDoc.fps,
             lights: sceneDoc.lights,
             world: sceneDoc.world,
+            camera: liveCamera,
+            cameraKeyframes: sceneDoc.cameraKeyframes,
             pretty: true,
           })
         : localizeGeneratedCodeComments(
@@ -1436,9 +2449,12 @@ export default function App() {
               format: threeExportMode,
               includeLightsAndWorld: threeExportIncludeLights,
               includeKeyframes: threeExportIncludeKeyframes,
+              fps: sceneDoc.fps,
               sceneName: exportName,
               lights: sceneDoc.lights,
               world: sceneDoc.world,
+              camera: liveCamera,
+              cameraKeyframes: sceneDoc.cameraKeyframes,
             }),
             lang
           );
@@ -1447,11 +2463,14 @@ export default function App() {
     return { content, stats: { meshes: entries.length, vertices, triangles }, savingsPct: 0 };
   }, [
     lang,
+    sceneDoc.cameraKeyframes,
+    sceneDoc.fps,
     sceneDoc.lights,
     sceneDoc.name,
     sceneDoc.objects,
     sceneDoc.world,
     selectedId,
+    selectedIds,
     threeExportIncludeKeyframes,
     threeExportIncludeLights,
     threeExportMode,
@@ -1476,13 +2495,19 @@ export default function App() {
       entries.push({ data: obj, geometry: geo });
     }
     if (entries.length === 0) return null;
+    const liveCamera = viewportRef.current?.getLiveCameraState() ?? undefined;
     const res = optimizeScene(
       entries,
       sceneDoc.name,
       optMode,
       optMode === 'custom' ? optCustomSettings : undefined,
       sceneDoc.lights,
-      sceneDoc.world
+      sceneDoc.world,
+      {
+        camera: liveCamera,
+        cameraKeyframes: sceneDoc.cameraKeyframes,
+        fps: sceneDoc.fps,
+      }
     );
     entries.forEach((e) => e.geometry.dispose());
     return res;
@@ -1490,6 +2515,8 @@ export default function App() {
     optCustomSettings,
     optMode,
     optimizerOpen,
+    sceneDoc.cameraKeyframes,
+    sceneDoc.fps,
     sceneDoc.lights,
     sceneDoc.name,
     sceneDoc.objects,
@@ -1533,7 +2560,7 @@ export default function App() {
     };
   }, []);
 
-  const executeSuperOptimization = useCallback(() => {
+  const executeSuperOptimization = useCallback((overrideSettings?: SuperModalSettings) => {
     const targets = sceneDoc.objects.filter((o) => o.visible);
     if (targets.length === 0) {
       setSuperResult(null);
@@ -1542,6 +2569,8 @@ export default function App() {
       showToast(t.toastNoObjectsToAnalyze);
       return;
     }
+
+    const cfg = overrideSettings ?? superSettingsRef.current;
 
     if (superTimerRef.current !== null) window.clearTimeout(superTimerRef.current);
     if (!superApplied) {
@@ -1565,9 +2594,17 @@ export default function App() {
         return;
       }
 
+      const liveCamera = viewportRef.current?.getLiveCameraState() ?? undefined;
       const res = runSuperOptimization(entries, sceneDoc.name, {
         lights: sceneDoc.lights,
         world: sceneDoc.world,
+        camera: liveCamera,
+        cameraKeyframes: sceneDoc.cameraKeyframes,
+        fps: sceneDoc.fps,
+        errorTolerance: cfg.errorTolerance,
+        enableQuantizedMesh: cfg.enableQuantizedMesh,
+        enableContourSimplify: cfg.enableContourSimplify,
+        enableCompactCode: cfg.enableCompactCode,
         onProgress: (p) => setSuperProgress(p),
       });
       entries.forEach((e) => e.geometry.dispose());
@@ -1583,6 +2620,13 @@ export default function App() {
       );
     }, 30);
   }, [sceneDoc, showToast, superApplied, t.optStatMathShort, t.toastNoObjectsToAnalyze, t.toastSuperReady]);
+
+  const handleUpdateSuperSettings = useCallback((patch: Partial<SuperModalSettings>) => {
+    const next: SuperModalSettings = { ...superSettingsRef.current, ...patch };
+    superSettingsRef.current = next;
+    setSuperSettings(next);
+    executeSuperOptimization(next);
+  }, [executeSuperOptimization]);
 
   const handleSelectSuperMode = useCallback(() => {
     setSuperModeActive(true);
@@ -1603,6 +2647,10 @@ export default function App() {
     commitScene((prev) => ({
       ...prev,
       objects: prev.objects.map((obj) => {
+        // Keep pure parametric primitives lightweight — don't needlessly bake them into customGeometry!
+        if (!obj.customGeometry && obj.modifiers.length === 0 && obj.kind !== 'imported') {
+          return obj;
+        }
         const geo = geoById.get(obj.id);
         if (!geo) return obj;
         const serialized = serializeGeometryData(geo);
@@ -1622,12 +2670,15 @@ export default function App() {
       showToast(t.toastNoBackup);
       return;
     }
-    historyRef.current.push(cloneSceneDocument(sceneDoc));
+    pendingDragSnapshotRef.current = null;
+    historyRef.current.push(cloneSceneDocument(sceneDocRef.current));
     forceHistoryTick((t) => t + 1);
-    setSceneDoc(cloneSceneDocument(superBackupDoc));
+    const restored = cloneSceneDocument(superBackupDoc);
+    sceneDocRef.current = restored;
+    setSceneDoc(restored);
     setSuperApplied(false);
     showToast(t.toastRestoredBackup);
-  }, [sceneDoc, showToast, superBackupDoc, t.toastNoBackup, t.toastRestoredBackup]);
+  }, [showToast, superBackupDoc, t.toastNoBackup, t.toastRestoredBackup]);
 
   const handleCopyAnyText = useCallback(
     (text: string) => {
@@ -1707,11 +2758,19 @@ export default function App() {
     optimizerOpen ||
     zipModalOpen ||
     zipExportOpen ||
+    tlndrExportOpen ||
     codeBuilderOpen ||
     Boolean(c4dReport) ||
     Boolean(psdReport);
 
   useEffect(() => {
+    let shiftTapActive = false;
+    let shiftDownAt = 0;
+
+    const cancelShiftTap = () => {
+      shiftTapActive = false;
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const inInput =
@@ -1722,8 +2781,12 @@ export default function App() {
           target.isContentEditable);
 
       if (e.key === 'Escape') {
+        cancelShiftTap();
         if (helpOpen) setHelpOpen(false);
-        if (renderImageUrl) setRenderImageUrl(null);
+        if (renderImageUrl) {
+          if (videoRendering) handleCancelVideoRender();
+          else handleCloseRenderModal();
+        }
         if (threeExportOpen) setThreeExportOpen(false);
         if (optimizerOpen) setOptimizerOpen(false);
         if (c4dReport) setC4dReport(null);
@@ -1735,7 +2798,21 @@ export default function App() {
         return;
       }
 
-      if (inInput || anyModalOpen) return;
+      if (inInput || anyModalOpen) {
+        cancelShiftTap();
+        return;
+      }
+
+      if (e.key === 'Shift') {
+        if (!e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          shiftTapActive = true;
+          shiftDownAt = performance.now();
+        }
+        return;
+      }
+
+      // Any other key pressed while holding Shift cancels the standalone Shift tap
+      cancelShiftTap();
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
@@ -1748,10 +2825,16 @@ export default function App() {
         handleRedo();
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'g') {
+        e.preventDefault();
+        if (e.shiftKey) handleUngroupSelected();
+        else handleGroupSelected();
+        return;
+      }
 
       if (e.shiftKey && e.key.toLowerCase() === 'd') {
         e.preventDefault();
-        if (selectedId) handleDuplicateObject(selectedId);
+        if (selectedIds.length > 0) handleDuplicateSelected();
         return;
       }
 
@@ -1760,7 +2843,7 @@ export default function App() {
           setTool('select');
           break;
         case 'g':
-          setTool('translate');
+          if (!e.ctrlKey && !e.metaKey) setTool('translate');
           break;
         case 'r':
           setTool('rotate');
@@ -1776,14 +2859,15 @@ export default function App() {
           break;
         case 'x':
         case 'delete':
-          if (mode === 'object' && selectedId) handleDeleteObject(selectedId);
+          if (mode === 'object' && selectedIds.length > 0) handleDeleteSelected();
           else if (mode === 'edit' && selectedFaces.length > 0) handleDeleteFaces();
           break;
         case 'f':
           if (selectedId) viewportRef.current?.focusObject(selectedId);
           break;
         case 'i':
-          handleAddKeyframe();
+          if (timelineTrack === 'camera') handleAddCameraKeyframe();
+          else handleAddKeyframe();
           break;
         case ' ':
           e.preventDefault();
@@ -1809,15 +2893,41 @@ export default function App() {
           break;
       }
     };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key !== 'Shift' || !shiftTapActive) return;
+      const elapsed = performance.now() - shiftDownAt;
+      shiftTapActive = false;
+      if (elapsed > 450 || anyModalOpen || mode !== 'object' || selectedIds.length === 0) return;
+      const nextTool: TransformTool =
+        tool === 'translate' ? 'rotate' : tool === 'rotate' ? 'scale' : 'translate';
+      setTool(nextTool);
+      const label =
+        nextTool === 'translate' ? t.toolMove : nextTool === 'rotate' ? t.toolRotate : t.toolScale;
+      showToast(label);
+    };
+
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('pointerdown', cancelShiftTap);
+    window.addEventListener('blur', cancelShiftTap);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('pointerdown', cancelShiftTap);
+      window.removeEventListener('blur', cancelShiftTap);
+    };
   }, [
     anyModalOpen,
     c4dReport,
+    handleAddCameraKeyframe,
     handleAddKeyframe,
+    timelineTrack,
     handleDeleteFaces,
-    handleDeleteObject,
-    handleDuplicateObject,
+    handleDeleteSelected,
+    handleDuplicateSelected,
+    handleGroupSelected,
+    handleUngroupSelected,
     handleRedo,
     handleSetMode,
     handleUndo,
@@ -1826,9 +2936,18 @@ export default function App() {
     optimizerOpen,
     psdReport,
     renderImageUrl,
+    videoRendering,
+    handleCancelVideoRender,
+    handleCloseRenderModal,
     selectedFaces.length,
     selectedId,
+    selectedIds,
+    showToast,
+    t.toolMove,
+    t.toolRotate,
+    t.toolScale,
     threeExportOpen,
+    tool,
     zipExportOpen,
     zipExporting,
     zipModalOpen,
@@ -1915,6 +3034,17 @@ export default function App() {
           e.target.value = '';
         }}
       />
+      <input
+        ref={skyInputRef}
+        type="file"
+        accept=".png,.jpg,.jpeg,.webp,.hdr"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) void handleLoadCustomSkyFile(f);
+          e.target.value = '';
+        }}
+      />
 
       {!zenMode && (
         <TopBar
@@ -1930,6 +3060,17 @@ export default function App() {
           onUndo={handleUndo}
           onRedo={handleRedo}
           onAddPrimitive={handleAddPrimitive}
+          onStartDragShape={(kind) => setDraggingShapeKind(kind)}
+          onEndDragShape={() => {
+            setDraggingShapeKind(null);
+            setShapeDropPos(null);
+            viewportRef.current?.setDropPreview(null);
+          }}
+          onToggleShapes={() => {
+            setMode('object');
+            setShapesOpen((v) => !v);
+          }}
+          shapesOpen={shapesOpen}
           onAddLight={handleAddLight}
           onOpenCodeBuilder={() => setCodeBuilderOpen(true)}
           onLoadPreset={handleLoadPreset}
@@ -1944,6 +3085,7 @@ export default function App() {
           onExportDXF={handleExportDXF}
           onExportZip={() => setZipExportOpen(true)}
           onExportJSON={handleExportJSON}
+          onExportTlndr={handleExportTlndr}
           onExportThreeJS={handleOpenThreeExport}
           onOpenOptimizer={() => setOptimizerOpen(true)}
           onRenderPreview={handleRenderPreview}
@@ -2089,9 +3231,9 @@ export default function App() {
               onSetTool={setTool}
               onToggleSpace={() => setSpace((s) => (s === 'world' ? 'local' : 'world'))}
               onSnapToGround={handleSnapToGround}
-              onDuplicate={() => selectedId && handleDuplicateObject(selectedId)}
+              onDuplicate={handleDuplicateSelected}
               onFocus={() => selectedId && viewportRef.current?.focusObject(selectedId)}
-              onDelete={() => selectedId && handleDeleteObject(selectedId)}
+              onDelete={handleDeleteSelected}
               onSetEditSubMode={(sub) => {
                 setEditSubMode(sub);
                 setSelectedFaces([]);
@@ -2110,18 +3252,91 @@ export default function App() {
               onSetSculptBrush={setSculptBrush}
               onSetSculptRadius={setSculptRadius}
               onSetSculptStrength={setSculptStrength}
+              shapesOpen={shapesOpen}
+              onToggleShapes={() => setShapesOpen((v) => !v)}
+            />
+          </div>
+        )}
+
+        {/* Geometric Shapes Drag-and-Drop Library Panel */}
+        {!zenMode && mode === 'object' && shapesOpen && (
+          <div
+            className={
+              isPortraitCompact
+                ? 'absolute inset-y-0 left-12 z-40 flex shadow-2xl'
+                : 'flex shrink-0'
+            }
+          >
+            <ShapeLibraryPanel
+              onAddShape={(kind) => handleAddPrimitiveAt(kind)}
+              onStartDragShape={(kind) => setDraggingShapeKind(kind)}
+              onEndDragShape={() => {
+                setDraggingShapeKind(null);
+                setShapeDropPos(null);
+                viewportRef.current?.setDropPreview(null);
+              }}
+              onClose={() => setShapesOpen(false)}
             />
           </div>
         )}
 
         {/* Unobstructed Central 3D Viewport */}
-        <section className="relative flex-1 min-w-0 min-h-0 overflow-hidden">
+        <section
+          className="relative flex-1 min-w-0 min-h-0 overflow-hidden"
+          onDragEnter={(e) => {
+            const isShape =
+              draggingShapeKind !== null || e.dataTransfer.types.includes(SHAPE_DRAG_MIME);
+            if (!isShape) return;
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onDragOver={(e) => {
+            const isShape =
+              draggingShapeKind !== null || e.dataTransfer.types.includes(SHAPE_DRAG_MIME);
+            if (!isShape) return;
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = 'copy';
+            const kind = draggingShapeKind ?? 'cube';
+            const hit = viewportRef.current?.pickDropPosition(e.clientX, e.clientY, kind);
+            if (hit) {
+              setShapeDropPos(hit.position);
+              viewportRef.current?.setDropPreview(hit.position, hit.surfaceY);
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setShapeDropPos(null);
+              viewportRef.current?.setDropPreview(null);
+            }
+          }}
+          onDrop={(e) => {
+            const isShape =
+              draggingShapeKind !== null || e.dataTransfer.types.includes(SHAPE_DRAG_MIME);
+            if (!isShape) return;
+            const rawKind = (
+              e.dataTransfer.getData(SHAPE_DRAG_MIME) ||
+              draggingShapeKind ||
+              e.dataTransfer.getData('text/plain') ||
+              ''
+            ).trim() as PrimitiveKind;
+            if (!rawKind || !(rawKind in PRIMITIVE_LABELS)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const hit = viewportRef.current?.pickDropPosition(e.clientX, e.clientY, rawKind);
+            handleAddPrimitiveAt(rawKind, hit?.position);
+            setDraggingShapeKind(null);
+            setShapeDropPos(null);
+            viewportRef.current?.setDropPreview(null);
+          }}
+        >
           <Viewport3D
             ref={viewportRef}
             objects={sceneDoc.objects}
             lights={sceneDoc.lights}
             world={sceneDoc.world}
             selectedId={selectedId}
+            selectedIds={selectedIds}
             mode={mode}
             editSubMode={editSubMode}
             tool={tool}
@@ -2137,12 +3352,12 @@ export default function App() {
             startFrame={sceneDoc.startFrame}
             endFrame={sceneDoc.endFrame}
             fps={sceneDoc.fps}
-            onSelectObject={(id) => {
-              setSelectedId(id);
-              setSelectedFaces([]);
-              setSelectedVertexIndex(null);
-            }}
+            cameraKeyframes={sceneDoc.cameraKeyframes}
+            onSelectObject={handleSelectObject}
             onObjectTransform={handleObjectTransform}
+            onObjectsTransform={handleObjectsTransform}
+            onObjectTransformStart={handleObjectTransformStart}
+            onObjectTransformCancel={handleObjectTransformCancel}
             onToggleFaceSelection={(idx, additive) => {
               setSelectedFaces((prev) => {
                 if (additive) {
@@ -2162,7 +3377,20 @@ export default function App() {
               setSelectedStats(selSt);
             }}
             hdrEnvTexture={hdrEnvTexture}
+            customSkyTexture={customSkyTexture}
           />
+
+          {/* Live 3D Shape Drag-and-Drop Coordinate Badge */}
+          {draggingShapeKind && shapeDropPos && (
+            <div className="pointer-events-none absolute left-1/2 top-11 z-30 -translate-x-1/2 rounded-full border border-[#e87a2e]/70 bg-[#181a1f]/90 px-3 py-1 text-[11px] font-medium text-[#eceef2] shadow-lg backdrop-blur-xs">
+              <span className="text-[#f4a261] font-semibold">
+                {localizePrimitive(draggingShapeKind, lang)}
+              </span>{' '}
+              <span className="font-mono text-[10px] text-[#9aa0ab]">
+                ({shapeDropPos[0].toFixed(1)}, {shapeDropPos[1].toFixed(1)}, {shapeDropPos[2].toFixed(1)})
+              </span>
+            </div>
+          )}
 
           {/* Quiet Top-Left Viewport Info (unboxed, zero pills) */}
           <div className="pointer-events-none absolute left-2.5 sm:left-3 top-2.5 flex max-w-[55%] sm:max-w-[65%] items-center gap-1.5 sm:gap-2 truncate text-[11px] font-medium text-[#b5bcc8] drop-shadow-[0_1px_2px_rgba(0,0,0,0.8)]">
@@ -2328,20 +3556,26 @@ export default function App() {
           >
             <InspectorPanel
               objects={sceneDoc.objects}
+              groups={sceneDoc.groups}
               lights={sceneDoc.lights}
               world={sceneDoc.world}
               selectedId={selectedId}
+              selectedIds={selectedIds}
               selectedLightId={selectedLightId}
               activeTab={inspectorTab}
               selectedStats={selectedStats}
               compactSheet={isPortraitCompact}
               onClosePanel={() => setInspectorOpen(false)}
               onSetTab={setInspectorTab}
-              onSelectObject={(id) => {
-                setSelectedId(id);
-                setSelectedFaces([]);
-                setSelectedVertexIndex(null);
-              }}
+              onSelectObject={handleSelectObject}
+              onGroupSelected={handleGroupSelected}
+              onUngroupSelected={handleUngroupSelected}
+              onSelectGroup={handleSelectGroup}
+              onToggleGroupCollapsed={handleToggleGroupCollapsed}
+              onToggleGroupVisible={handleToggleGroupVisible}
+              onRenameGroup={handleRenameGroup}
+              onUngroupById={handleUngroupById}
+              onDeleteGroup={handleDeleteGroup}
               onSelectLight={setSelectedLightId}
               onToggleObjectVisible={(id) =>
                 commitScene(
@@ -2351,7 +3585,7 @@ export default function App() {
                       o.id === id ? { ...o, visible: !o.visible } : o
                     ),
                   }),
-                  false
+                  true
                 )
               }
               onToggleLightVisible={(id) =>
@@ -2362,7 +3596,7 @@ export default function App() {
                       l.id === id ? { ...l, visible: !l.visible } : l
                     ),
                   }),
-                  false
+                  true
                 )
               }
               onRenameObject={(id, name) =>
@@ -2371,7 +3605,8 @@ export default function App() {
                     ...prev,
                     objects: prev.objects.map((o) => (o.id === id ? { ...o, name } : o)),
                   }),
-                  false
+                  true,
+                  { coalesceKey: `rename:${id}`, windowMs: 1200 }
                 )
               }
               onDuplicateObject={handleDuplicateObject}
@@ -2382,9 +3617,7 @@ export default function App() {
                   lights: prev.lights.filter((l) => l.id !== id),
                 }))
               }
-              onUpdateTransform={(id, pos, rot, sc) =>
-                handleObjectTransform(id, pos, rot, sc, true)
-              }
+              onUpdateTransform={handleInspectorTransform}
               onResetTransform={handleResetTransform}
               onUpdateObjectFlags={(id, patch) =>
                 commitScene(
@@ -2392,7 +3625,7 @@ export default function App() {
                     ...prev,
                     objects: prev.objects.map((o) => (o.id === id ? { ...o, ...patch } : o)),
                   }),
-                  false
+                  true
                 )
               }
               onUpdateMaterial={handleUpdateMaterial}
@@ -2401,18 +3634,25 @@ export default function App() {
               onRemoveModifier={handleRemoveModifier}
               onMoveModifier={handleMoveModifier}
               onApplyModifiers={handleApplyModifiers}
-              onUpdateLight={(id, patch) =>
+              onUpdateLight={(id, patch) => {
+                const keys = Object.keys(patch);
                 commitScene(
                   (prev) => ({
                     ...prev,
                     lights: prev.lights.map((l) => (l.id === id ? { ...l, ...patch } : l)),
                   }),
-                  false
-                )
-              }
-              onUpdateWorld={(patch: Partial<WorldSettings>) =>
-                commitScene((prev) => ({ ...prev, world: { ...prev.world, ...patch } }), false)
-              }
+                  true,
+                  keys.length === 1 ? { coalesceKey: `light:${id}:${keys[0]}` } : undefined
+                );
+              }}
+              onUpdateWorld={(patch: Partial<WorldSettings>) => {
+                const keys = Object.keys(patch);
+                commitScene(
+                  (prev) => ({ ...prev, world: { ...prev.world, ...patch } }),
+                  true,
+                  keys.length === 1 ? { coalesceKey: `world:${keys[0]}` } : undefined
+                );
+              }}
               onUploadTexture={(objId) => {
                 textureTargetIdRef.current = objId;
                 textureInputRef.current?.click();
@@ -2440,44 +3680,115 @@ export default function App() {
                 });
                 commitScene(
                   (prev) => ({ ...prev, world: { ...prev.world, envMapName: undefined } }),
-                  false
+                  true
                 );
                 showToast(t.toastDefaultIblRestored);
               }}
+              onUploadCustomSky={() => skyInputRef.current?.click()}
+              onClearCustomSky={handleClearCustomSky}
             />
           </div>
         )}
       </main>
 
-      {!zenMode && (
-        <TimelineBar
-          frame={currentFrame}
-          startFrame={sceneDoc.startFrame}
-          endFrame={sceneDoc.endFrame}
-          fps={sceneDoc.fps}
-          playing={isPlaying}
-          collapsed={timelineCollapsed}
-          graphOpen={graphOpen}
-          hasSelection={Boolean(selectedId)}
-          keyframes={selectedObj?.keyframes ?? []}
-          onToggleCollapse={() => setTimelineCollapsed((c) => !c)}
-          onToggleGraph={() => setGraphOpen((g) => !g)}
-          onSetFrame={setCurrentFrame}
-          onTogglePlay={() => setIsPlaying((p) => !p)}
-          onSetEndFrame={(end) =>
-            commitScene((prev) => ({ ...prev, endFrame: end }), false)
-          }
-          onAddKeyframe={handleAddKeyframe}
-          onRemoveKeyframe={handleRemoveKeyframe}
-          onUpdateSegmentEasing={handleUpdateSegmentEasing}
-          onApplyEasingToAll={handleApplyEasingToAll}
-        />
-      )}
+      {!zenMode && (() => {
+        const roundedFrame = Math.round(currentFrame);
+        const vecDiff = (a: [number, number, number], b: [number, number, number]) =>
+          Math.abs(a[0] - b[0]) > 1e-3 || Math.abs(a[1] - b[1]) > 1e-3 || Math.abs(a[2] - b[2]) > 1e-3;
+        const keyframeDirty =
+          !isPlaying &&
+          selectedIds.some((id) => {
+            const obj = sceneDoc.objects.find((o) => o.id === id);
+            if (!obj) return false;
+            const existingKf = obj.keyframes.find((k) => k.frame === roundedFrame);
+            if (!existingKf) return false;
+            const liveT = viewportRef.current?.getLiveObjectTransform(id);
+            const curPos = liveT?.position ?? obj.position;
+            const curRot = liveT?.rotation ?? obj.rotation;
+            const curScale = liveT?.scale ?? obj.scale;
+            return (
+              vecDiff(curPos, existingKf.position) ||
+              vecDiff(curRot, existingKf.rotation) ||
+              vecDiff(curScale, existingKf.scale)
+            );
+          });
+        const cameraKf = !isPlaying
+          ? (sceneDoc.cameraKeyframes ?? []).find((k) => k.frame === roundedFrame)
+          : undefined;
+        const liveCam = cameraKf ? viewportRef.current?.getLiveCameraState() : null;
+        const cameraKeyframeDirty = Boolean(
+          cameraKf &&
+            liveCam &&
+            (vecDiff(liveCam.position, cameraKf.position) ||
+              vecDiff(liveCam.target, cameraKf.target) ||
+              Math.abs(liveCam.fov - (cameraKf.fov ?? 42)) > 0.05)
+        );
+        return (
+          <TimelineBar
+            frame={currentFrame}
+            startFrame={sceneDoc.startFrame}
+            endFrame={sceneDoc.endFrame}
+            fps={sceneDoc.fps}
+            playing={isPlaying}
+            collapsed={timelineCollapsed}
+            graphOpen={graphOpen}
+            hasSelection={Boolean(selectedId)}
+            keyframeDirty={keyframeDirty}
+            keyframes={selectedObj?.keyframes ?? []}
+            cameraKeyframes={sceneDoc.cameraKeyframes ?? []}
+            cameraKeyframeDirty={cameraKeyframeDirty}
+            timelineTrack={timelineTrack}
+            onChangeTrack={setTimelineTrack}
+            onToggleCollapse={() => setTimelineCollapsed((c) => !c)}
+            onToggleGraph={() => setGraphOpen((g) => !g)}
+            onSetFrame={setCurrentFrame}
+            onTogglePlay={() => setIsPlaying((p) => !p)}
+            onSetPlaying={setIsPlaying}
+            onSetEndFrame={(end) =>
+              commitScene(
+                (prev) => ({ ...prev, endFrame: end }),
+                true,
+                { coalesceKey: 'timeline:endFrame' }
+              )
+            }
+            onAddKeyframe={
+              timelineTrack === 'camera' ? handleAddCameraKeyframe : handleAddKeyframe
+            }
+            onRemoveKeyframe={
+              timelineTrack === 'camera' ? handleRemoveCameraKeyframe : handleRemoveKeyframe
+            }
+            onMoveKeyframe={
+              timelineTrack === 'camera' ? handleMoveCameraKeyframe : handleMoveKeyframe
+            }
+            onUpdateSegmentEasing={
+              timelineTrack === 'camera'
+                ? handleUpdateCameraSegmentEasing
+                : handleUpdateSegmentEasing
+            }
+            onApplyEasingToAll={
+              timelineTrack === 'camera'
+                ? handleApplyCameraEasingToAll
+                : handleApplyEasingToAll
+            }
+          />
+        );
+      })()}
 
       <RenderModal
         imageUrl={renderImageUrl}
         defaultFileName={`${getLocalizedFileStem(sceneDoc.name, lang)}-render`}
-        onClose={() => setRenderImageUrl(null)}
+        sceneStartFrame={sceneDoc.startFrame}
+        sceneEndFrame={sceneDoc.endFrame}
+        sceneFps={sceneDoc.fps}
+        cameraKeyframeCount={sceneDoc.cameraKeyframes?.length ?? 0}
+        videoRendering={videoRendering}
+        videoProgress={videoProgress}
+        videoResult={videoResult}
+        onStartVideoRender={handleStartVideoRender}
+        onCancelVideoRender={handleCancelVideoRender}
+        onClearVideoResult={handleClearVideoResult}
+        onDownloadVideo={handleDownloadVideo}
+        onClose={handleCloseRenderModal}
         onDownload={(customName) => {
           if (renderImageUrl) {
             const stem = resolveExportStem(
@@ -2561,10 +3872,98 @@ export default function App() {
         onExportGLB={(customName) => {
           if (!optimizerResult) return;
           const base = resolveExportStem(customName, sceneDoc.name, lang);
-          void exportSceneToGLB(optimizerResult.rebuiltGroup, `${base}.optimized.glb`).then(
+          const liveCam = viewportRef.current?.getLiveCameraState() ?? undefined;
+          const clip = buildSceneAnimationClip(
+            sceneDoc.objects,
+            sceneDoc.fps,
+            'Threelender_Animation',
+            sceneDoc.cameraKeyframes
+          );
+          void exportSceneToGLB(
+            optimizerResult.rebuiltGroup,
+            `${base}.optimized.glb`,
+            clip ? [clip] : [],
+            { camera: liveCam, cameraKeyframes: sceneDoc.cameraKeyframes }
+          ).then(
             () => showToast(t.toastOptGlbDownloaded),
             () => showToast(t.toastGlbExportError)
           );
+        }}
+        onExportOBJ={(customName) => {
+          const target = superModeActive ? superResult?.rebuiltGroup : optimizerResult?.rebuiltGroup;
+          if (!target) return;
+          const base = resolveExportStem(customName, sceneDoc.name, lang);
+          const suffix = superModeActive ? 'super' : 'optimized';
+          exportSceneToOBJ(target, `${base}.${suffix}.obj`);
+          showToast(t.toastObjExported);
+        }}
+        onExportOBJMTL={(customName) => {
+          const target = superModeActive ? superResult?.rebuiltGroup : optimizerResult?.rebuiltGroup;
+          if (!target) return;
+          const base = resolveExportStem(customName, sceneDoc.name, lang);
+          const suffix = superModeActive ? 'super' : 'optimized';
+          const { objFilename, mtlFilename } = exportSceneToOBJWithMTL(
+            target,
+            `${base}.${suffix}`
+          );
+          showToast(`${t.exportSection}: ${objFilename} + ${mtlFilename}`);
+        }}
+        onExportSTL={(customName) => {
+          const target = superModeActive ? superResult?.rebuiltGroup : optimizerResult?.rebuiltGroup;
+          if (!target) return;
+          const base = resolveExportStem(customName, sceneDoc.name, lang);
+          const suffix = superModeActive ? 'super' : 'optimized';
+          exportSceneToSTL(target, `${base}.${suffix}.stl`);
+          showToast(t.toastStlExported);
+        }}
+        onExport3DS={(customName) => {
+          const target = superModeActive ? superResult?.rebuiltGroup : optimizerResult?.rebuiltGroup;
+          if (!target) return;
+          const base = resolveExportStem(customName, sceneDoc.name, lang);
+          const suffix = superModeActive ? 'super' : 'optimized';
+          const res = exportSceneTo3DS(target, `${base}.${suffix}.3ds`);
+          showToast(
+            res.warnings.length > 0
+              ? `${t.toast3dsExported} (${res.meshCount} ${t.meshUnit}) · ${localizeEngineMessage(res.warnings[0], lang)}`
+              : `${t.toast3dsExported} (${res.meshCount} ${t.meshUnit}, ${res.materialCount} mat)`
+          );
+        }}
+        onExportDXF={(customName) => {
+          const target = superModeActive ? superResult?.rebuiltGroup : optimizerResult?.rebuiltGroup;
+          if (!target) return;
+          const base = resolveExportStem(customName, sceneDoc.name, lang);
+          const suffix = superModeActive ? 'super' : 'optimized';
+          exportSceneToDXF(target, `${base}.${suffix}.dxf`);
+          showToast(t.toastDxfExported);
+        }}
+        onExportZip={(customName) => {
+          const target = superModeActive ? superResult?.rebuiltGroup : optimizerResult?.rebuiltGroup;
+          if (!target) return;
+          const base = resolveExportStem(customName, sceneDoc.name, lang);
+          const suffix = superModeActive ? 'super' : 'optimized';
+          void exportSceneToZipBlob(target, sceneDoc, {
+            format: 'both',
+            includeTextures: true,
+            includeProjectJson: true,
+            preserveFolderStructure: true,
+            baseName: `${base}.${suffix}`,
+          }).then(
+            (summary) => {
+              triggerZipDownload(summary);
+              showToast(`ZIP: ${summary.fileName} (${summary.fileList.length} ${t.zipFilesUnit})`);
+            },
+            () => showToast(t.toastZipExportError)
+          );
+        }}
+        onExportSceneJSON={(customName) => {
+          const base = resolveExportStem(customName, sceneDoc.name, lang);
+          const suffix = superModeActive ? 'super' : 'optimized';
+          exportTextFile(
+            serializeScene(sceneDoc),
+            `${base}.${suffix}.scene.json`,
+            'application/json'
+          );
+          showToast(t.toastJsonSaved);
         }}
         onExportBinary={(customName) => {
           if (!optimizerResult) return;
@@ -2581,9 +3980,11 @@ export default function App() {
         superHasBackup={Boolean(superBackupDoc)}
         superApplied={superApplied}
         onSelectSuperMode={handleSelectSuperMode}
-        onRunSuperAgain={executeSuperOptimization}
+        onRunSuperAgain={() => executeSuperOptimization()}
         onApplySuperToScene={handleApplySuperToScene}
         onRestoreSuperBackup={handleRestoreSuperBackup}
+        superSettings={superSettings}
+        onUpdateSuperSettings={handleUpdateSuperSettings}
         onExportSuperJS={(customName) => {
           if (!superResult) return;
           const base = resolveExportStem(customName, sceneDoc.name, lang);
@@ -2613,7 +4014,19 @@ export default function App() {
         onExportSuperGLB={(customName) => {
           if (!superResult) return;
           const base = resolveExportStem(customName, sceneDoc.name, lang);
-          void exportSceneToGLB(superResult.rebuiltGroup, `${base}.super.glb`).then(
+          const liveCam = viewportRef.current?.getLiveCameraState() ?? undefined;
+          const clip = buildSceneAnimationClip(
+            sceneDoc.objects,
+            sceneDoc.fps,
+            'Threelender_Animation',
+            sceneDoc.cameraKeyframes
+          );
+          void exportSceneToGLB(
+            superResult.rebuiltGroup,
+            `${base}.super.glb`,
+            clip ? [clip] : [],
+            { camera: liveCam, cameraKeyframes: sceneDoc.cameraKeyframes }
+          ).then(
             () => showToast(t.toastSuperGlbDownloaded),
             () => showToast(t.toastGlbExportError)
           );
@@ -2701,6 +4114,14 @@ export default function App() {
         open={codeBuilderOpen}
         onAddObjects={handleAddCodeObjects}
         onClose={() => setCodeBuilderOpen(false)}
+      />
+      <TlndrExportModal
+        open={tlndrExportOpen}
+        sceneDoc={sceneDoc}
+        liveCamera={viewportRef.current?.getLiveCameraState() ?? undefined}
+        defaultFileName={getLocalizedFileStem(sceneDoc.name, lang)}
+        onExport={handleConfirmExportTlndr}
+        onClose={() => setTlndrExportOpen(false)}
       />
 
       {/* Drag & Drop 3D Model Overlay */}

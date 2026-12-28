@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type {
+  CameraKeyframe,
   MaterialConfig,
   SceneLightData,
   SceneObjectData,
@@ -8,8 +9,23 @@ import type {
 } from '../types/studio';
 import { serializeGeometryData } from './geometryOps';
 import { DEFAULT_MATERIAL, generateId } from './sceneModel';
+import {
+  buildAnimationCodeHelper,
+  buildAnimationUsageComment,
+  buildCameraDeclarationsCode,
+  buildCameraNodeForExport,
+  buildCameraSampleHelper,
+  buildEasingCodeHelper,
+  buildSceneAnimationClip,
+  resolveExportCamera,
+  roundCameraKeyframesForExport,
+  roundKeyframesForExport,
+  type CameraExportState,
+} from './animationExport';
+import { buildSkyExportCode, extractSkyConfigFromWorld } from './skyAndNeon';
 
 export const SUPPORTED_MODEL_EXTENSIONS = [
+  '.tlndr',
   '.glb',
   '.gltf',
   '.obj',
@@ -29,6 +45,7 @@ export const SUPPORTED_MODEL_EXTENSIONS = [
   '.tga',
   '.hdr',
   '.blend',
+  '.ts',
   '.json',
   '.zip',
 ] as const;
@@ -50,6 +67,9 @@ export interface ThreeJsCodeOptions {
   lights?: SceneLightData[];
   world?: WorldSettings;
   precision?: number;
+  fps?: number;
+  camera?: CameraExportState;
+  cameraKeyframes?: CameraKeyframe[];
 }
 
 export function isSupportedImportFile(filename: string): boolean {
@@ -416,10 +436,11 @@ function materialGroupKey(m: MaterialConfig): string {
 export function convertObject3DToSceneObjects(
   root: THREE.Object3D,
   baseName: string,
-  options: { maxSeparateMeshes?: number; normalizeSize?: boolean } = {}
+  options: { maxSeparateMeshes?: number; normalizeSize?: boolean; preserveTransforms?: boolean } = {}
 ): SceneObjectData[] {
   const maxSeparate = options.maxSeparateMeshes ?? 24;
   const shouldNormalize = options.normalizeSize ?? true;
+  const preserveTransforms = Boolean(options.preserveTransforms) && !shouldNormalize;
 
   root.updateMatrixWorld(true);
 
@@ -429,16 +450,20 @@ export function convertObject3DToSceneObjects(
     material: MaterialConfig;
     castShadow: boolean;
     receiveShadow: boolean;
+    worldMatrix?: THREE.Matrix4;
   }[] = [];
 
   root.traverse((child) => {
     if (!(child as THREE.Mesh).isMesh) return;
+    if (child.name === '__threelender_sky_dome__') return;
     const mesh = child as THREE.Mesh;
     const posAttr = mesh.geometry?.getAttribute('position');
     if (!posAttr || posAttr.count < 3) return;
 
     const baseGeo = normalizeGeometryAttributes(mesh.geometry);
-    baseGeo.applyMatrix4(mesh.matrixWorld);
+    if (!preserveTransforms) {
+      baseGeo.applyMatrix4(mesh.matrixWorld);
+    }
     baseGeo.computeVertexNormals();
 
     const meshName = mesh.name?.trim() || `${baseName}_${collected.length + 1}`;
@@ -490,8 +515,9 @@ export function convertObject3DToSceneObjects(
                 : `${meshName}_${matIdx + 1}`,
             geometry: mergedPart,
             material: extractMaterialConfigFromThree(matObj),
-            castShadow: true,
-            receiveShadow: true,
+            castShadow: Boolean(mesh.castShadow),
+            receiveShadow: mesh.receiveShadow !== false,
+            ...(preserveTransforms ? { worldMatrix: mesh.matrixWorld.clone() } : {}),
           });
         });
         baseGeo.dispose();
@@ -504,8 +530,9 @@ export function convertObject3DToSceneObjects(
       name: meshName,
       geometry: baseGeo,
       material: extractMaterialConfigFromThree(mesh.material),
-      castShadow: true,
-      receiveShadow: true,
+      castShadow: Boolean(mesh.castShadow),
+      receiveShadow: mesh.receiveShadow !== false,
+      ...(preserveTransforms ? { worldMatrix: mesh.matrixWorld.clone() } : {}),
     });
   });
 
@@ -549,6 +576,15 @@ export function convertObject3DToSceneObjects(
 
   // If too many sub-meshes exist, first merge parts that share the exact same PBR material & textures
   if (collected.length > maxSeparate) {
+    // Bake deferred world matrices into geometries before merging buckets
+    for (const c of collected) {
+      if (c.worldMatrix) {
+        c.geometry.applyMatrix4(c.worldMatrix);
+        c.geometry.computeVertexNormals();
+        c.geometry.computeBoundingBox();
+        c.worldMatrix = undefined;
+      }
+    }
     const bucketMap = new Map<
       string,
       { name: string; material: MaterialConfig; parts: THREE.BufferGeometry[] }
@@ -727,10 +763,51 @@ export function convertObject3DToSceneObjects(
     }
   }
 
-  // Keep each mesh separate & center its own local pivot so TransformControls gizmo sits cleanly inside it
+  // Keep each mesh separate; when preserveTransforms is true keep exact local pivot + TRS
+  // so imported keyframes align 1:1 without double-rotation or baked-scale distortion.
   const results: SceneObjectData[] = [];
+  const tmpPos = new THREE.Vector3();
+  const tmpQuat = new THREE.Quaternion();
+  const tmpScale = new THREE.Vector3();
+  const tmpEuler = new THREE.Euler(0, 0, 0, 'XYZ');
+
   for (let i = 0; i < itemsToEmit.length; i++) {
     const item = itemsToEmit[i];
+
+    const displayName =
+      preserveTransforms && item.name
+        ? item.name
+        : itemsToEmit.length === 1
+        ? baseName
+        : item.name.startsWith('mesh_') || item.name === 'Object_0'
+        ? `${baseName} ${i + 1}`
+        : item.name;
+
+    if (preserveTransforms && item.worldMatrix) {
+      item.worldMatrix.decompose(tmpPos, tmpQuat, tmpScale);
+      tmpEuler.setFromQuaternion(tmpQuat, 'XYZ');
+      item.geometry.computeBoundingBox();
+      item.geometry.computeBoundingSphere();
+      results.push({
+        id: generateId('imp'),
+        name: displayName,
+        kind: 'imported',
+        position: [roundNum(tmpPos.x, 4), roundNum(tmpPos.y, 4), roundNum(tmpPos.z, 4)],
+        rotation: [roundNum(tmpEuler.x, 4), roundNum(tmpEuler.y, 4), roundNum(tmpEuler.z, 4)],
+        scale: [roundNum(tmpScale.x, 4), roundNum(tmpScale.y, 4), roundNum(tmpScale.z, 4)],
+        visible: true,
+        locked: false,
+        castShadow: item.castShadow,
+        receiveShadow: item.receiveShadow,
+        material: item.material,
+        modifiers: [],
+        keyframes: [],
+        customGeometry: serializeGeometryData(item.geometry),
+      });
+      item.geometry.dispose();
+      continue;
+    }
+
     applyGlobalNormalization(item.geometry);
 
     const localCenter = new THREE.Vector3();
@@ -741,13 +818,6 @@ export function convertObject3DToSceneObjects(
       item.geometry.computeBoundingBox();
       item.geometry.computeBoundingSphere();
     }
-
-    const displayName =
-      itemsToEmit.length === 1
-        ? baseName
-        : item.name.startsWith('mesh_') || item.name === 'Object_0'
-        ? `${baseName} ${i + 1}`
-        : item.name;
 
     results.push({
       id: generateId('imp'),
@@ -819,11 +889,39 @@ export function generateThreeJsCode(
     return candidate;
   };
 
+  const safeFps = Math.max(1, Number.isFinite(options.fps) ? Math.round(options.fps!) : 24);
+  const roundedCamKfs =
+    options.includeKeyframes && options.cameraKeyframes && options.cameraKeyframes.length > 0
+      ? roundCameraKeyframesForExport(options.cameraKeyframes)
+      : [];
+  const hasCamKfs = roundedCamKfs.length > 0;
+  const resolvedCam = resolveExportCamera(options.camera, options.includeKeyframes ? options.cameraKeyframes : undefined);
+  const hasObjectKfs = options.includeKeyframes && entries.some((e) => e.data.keyframes.length > 0);
+  const hasAnyAnim = hasObjectKfs || hasCamKfs;
+
   const lines: string[] = [];
   lines.push(`// Threelender tərəfindən yaradılmış Three.js ${isTs ? 'TypeScript' : 'JavaScript'} modulu`);
   lines.push(`// Səhnə: ${options.sceneName}`);
   lines.push(`// Obyekt sayı: ${entries.length}`);
+  if (resolvedCam) {
+    lines.push(`// Kamera: ${hasCamKfs ? `${roundedCamKfs.length} keyframe` : 'statik'}`);
+  }
+  if (hasAnyAnim) {
+    lines.push(`// FPS: ${safeFps}`);
+  }
   lines.push(`import * as THREE from 'three';`);
+  if (hasAnyAnim) {
+    lines.push(`export const animationFps = ${safeFps};`);
+  }
+  if (resolvedCam || hasCamKfs) {
+    lines.push(...buildCameraDeclarationsCode(options.format, resolvedCam, roundedCamKfs));
+  }
+  const skyExport = options.includeLightsAndWorld
+    ? buildSkyExportCode(options.format, options.world, false)
+    : { declarations: [], sceneLines: [] };
+  if (skyExport.declarations.length > 0) {
+    lines.push(...skyExport.declarations);
+  }
   lines.push('');
 
   if (options.includeLightsAndWorld && options.world) {
@@ -834,6 +932,9 @@ export function generateThreeJsCode(
       lines.push(
         `  scene.fog = new THREE.FogExp2('${options.world.fogColor}', ${roundNum(options.world.fogDensity, 4)});`
       );
+    }
+    if (skyExport.sceneLines.length > 0) {
+      lines.push(...skyExport.sceneLines);
     }
     lines.push(`  const root = new THREE.Group();`);
     lines.push(`  root.name = ${JSON.stringify(options.sceneName)};`);
@@ -1010,10 +1111,35 @@ export function generateThreeJsCode(
     lines.push(`}`);
   }
 
+  if (hasAnyAnim) {
+    lines.push('');
+    lines.push(buildEasingCodeHelper(options.format));
+  }
+  if (hasCamKfs) {
+    lines.push('');
+    lines.push(buildCameraSampleHelper(options.format));
+  }
   if (options.includeKeyframes && keyframeSpecs.length > 0) {
     lines.push('');
+    lines.push(
+      buildAnimationCodeHelper(options.format, safeFps, {
+        includeFps: false,
+        includeEasing: false,
+        includeUsageComment: false,
+      })
+    );
+    lines.push('');
     lines.push(`// Açar kadr (Keyframe) animasiya verilənləri`);
-    lines.push(`export const keyframesData = ${JSON.stringify(keyframeSpecs, null, 2)};`);
+    const kfType = isTs
+      ? ': { name: string; keyframes: { frame: number; position: [number, number, number]; rotation: [number, number, number]; scale: [number, number, number]; easing?: string; bezier?: number[] }[] }[]'
+      : '';
+    lines.push(
+      `export const keyframesData${kfType} = ${JSON.stringify(roundKeyframesForExport(keyframeSpecs))};`
+    );
+  }
+  if (hasAnyAnim || resolvedCam) {
+    lines.push('');
+    lines.push(buildAnimationUsageComment(exportFnName, Boolean(resolvedCam), hasObjectKfs, hasCamKfs));
   }
 
   return lines.join('\n') + '\n';
@@ -1062,8 +1188,12 @@ export function generateThreeJsJSON(
   sceneName: string,
   options: {
     includeLightsAndWorld?: boolean;
+    includeKeyframes?: boolean;
+    fps?: number;
     lights?: SceneLightData[];
     world?: WorldSettings;
+    camera?: CameraExportState;
+    cameraKeyframes?: CameraKeyframe[];
     pretty?: boolean;
   } = {}
 ): string {
@@ -1123,6 +1253,43 @@ export function generateThreeJsJSON(
     }
   }
 
+  const safeFps = Math.max(1, Number.isFinite(options.fps) ? Math.round(options.fps!) : 24);
+  const includeKf = options.includeKeyframes !== false;
+  const activeCamKfs = includeKf && options.cameraKeyframes && options.cameraKeyframes.length > 0
+    ? options.cameraKeyframes
+    : undefined;
+  const resolvedCam = resolveExportCamera(options.camera, activeCamKfs);
+
+  if (resolvedCam) {
+    const camNode = buildCameraNodeForExport(resolvedCam, activeCamKfs, 'Threelender_Camera');
+    if (camNode) root.add(camNode);
+  }
+
+  const skyCfg = includeScene ? extractSkyConfigFromWorld(options.world) : null;
+  if (resolvedCam || activeCamKfs || skyCfg) {
+    root.userData = {
+      ...root.userData,
+      threelender: {
+        fps: safeFps,
+        ...(resolvedCam ? { camera: resolvedCam } : {}),
+        ...(activeCamKfs ? { cameraKeyframes: roundCameraKeyframesForExport(activeCamKfs) } : {}),
+        ...(skyCfg ? { sky: skyCfg } : {}),
+      },
+    };
+  }
+
+  if (includeKf) {
+    const clip = buildSceneAnimationClip(
+      entries.map((e) => e.data),
+      safeFps,
+      'Threelender_Animation',
+      activeCamKfs,
+      'Threelender_Camera'
+    );
+    if (clip) {
+      root.animations = [clip];
+    }
+  }
   const json = root.toJSON();
   createdGeos.forEach((g) => g.dispose());
   createdMats.forEach((m) => m.dispose());

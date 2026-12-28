@@ -18,6 +18,7 @@ import {
 import { convertObject3DToSceneObjects, sanitizeIdentifier } from './threejsConverter';
 import { sanitizeFileStem } from '../i18n/outputFileName';
 import { serializeScene } from './sceneModel';
+import { buildCameraNodeForExport, buildSceneAnimationClip } from './animationExport';
 import type { SceneDocument, SceneObjectData } from '../types/studio';
 
 // ============================================================
@@ -2078,13 +2079,30 @@ export async function exportSceneToZipBlob(
   // 3) Export GLB
   if (options.format === 'glb' || options.format === 'both') {
     try {
+      const clip = buildSceneAnimationClip(
+        sceneDoc.objects,
+        sceneDoc.fps,
+        'Threelender_Animation',
+        sceneDoc.cameraKeyframes
+      );
+      const gltfOpts: Record<string, unknown> = { binary: true };
+      if (clip) gltfOpts.animations = [clip];
+      let glbRoot: THREE.Object3D = exportRoot;
+      const camNode = buildCameraNodeForExport(undefined, sceneDoc.cameraKeyframes, 'Threelender_Camera');
+      if (camNode) {
+        const wrapper = new THREE.Group();
+        wrapper.name = exportRoot.name || 'Threelender_Scene';
+        exportRoot.children.forEach((child) => wrapper.add(child.clone(true)));
+        wrapper.add(camNode);
+        glbRoot = wrapper;
+      }
       const glbData = await new Promise<ArrayBuffer | Record<string, unknown>>((resolve, reject) => {
         const exporter = new GLTFExporter();
         exporter.parse(
-          exportRoot,
+          glbRoot,
           (result) => resolve(result as ArrayBuffer | Record<string, unknown>),
           (err) => reject(err),
-          { binary: true }
+          gltfOpts
         );
       });
       if (glbData instanceof ArrayBuffer) {
@@ -2104,7 +2122,20 @@ export async function exportSceneToZipBlob(
     }
   }
 
-  // 4) Optional Threelender project JSON
+  // 4) Optional Threelender project JSON & Custom Skybox image file
+  if (sceneDoc.world.skyEnabled && sceneDoc.world.skyImageDataUrl) {
+    const skyDecoded = dataUrlToUint8(sceneDoc.world.skyImageDataUrl);
+    if (skyDecoded) {
+      const skyBase = sanitizeIdentifier(
+        (sceneDoc.world.skyImageName || 'custom_sky').replace(/\.[^.]+$/, ''),
+        'custom_sky'
+      ).toLowerCase();
+      const skyPath = `skybox/${skyBase}${skyDecoded.ext}`;
+      zip.file(skyPath, skyDecoded.bytes);
+      fileList.push(skyPath);
+    }
+  }
+
   if (options.includeProjectJson) {
     const projectPath = 'project.json';
     zip.file(projectPath, serializeScene(sceneDoc));

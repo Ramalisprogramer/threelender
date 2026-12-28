@@ -21,11 +21,14 @@ import {
   Redo2,
   Save,
   Search,
+  Shapes,
+  Sparkles,
   Sun,
   Undo2,
   Upload,
   Check,
 } from 'lucide-react';
+import { SHAPE_DRAG_MIME } from './ShapeLibraryPanel';
 import type {
   CameraPreset,
   EditorMode,
@@ -53,6 +56,10 @@ interface TopBarProps {
   onUndo: () => void;
   onRedo: () => void;
   onAddPrimitive: (kind: PrimitiveKind) => void;
+  onStartDragShape?: (kind: PrimitiveKind) => void;
+  onEndDragShape?: () => void;
+  onToggleShapes?: () => void;
+  shapesOpen?: boolean;
   onAddLight: (kind: LightKind) => void;
   onOpenCodeBuilder: () => void;
   onLoadPreset: (preset: ScenePresetId) => void;
@@ -67,6 +74,7 @@ interface TopBarProps {
   onExportDXF: () => void;
   onExportZip: () => void;
   onExportJSON: () => void;
+  onExportTlndr: () => void;
   onExportThreeJS: () => void;
   onOpenOptimizer: () => void;
   onRenderPreview: () => void;
@@ -84,11 +92,24 @@ interface TopBarProps {
 const PRIMITIVE_GROUPS: { key: 'basicShapes' | 'proceduralShapes'; items: PrimitiveKind[] }[] = [
   {
     key: 'basicShapes',
-    items: ['cube', 'sphere', 'cylinder', 'cone', 'torus', 'plane', 'capsule', 'icosahedron'],
+    items: [
+      'cube',
+      'sphere',
+      'cylinder',
+      'cone',
+      'capsule',
+      'plane',
+      'pyramid',
+      'prism',
+      'wedge',
+      'octahedron',
+      'icosahedron',
+      'dodecahedron',
+    ],
   },
   {
     key: 'proceduralShapes',
-    items: ['torusKnot', 'vase', 'gear', 'arch', 'monkey'],
+    items: ['torus', 'tube', 'ring', 'hemisphere', 'arch', 'torusKnot'],
   },
 ];
 
@@ -114,6 +135,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   onUndo,
   onRedo,
   onAddPrimitive,
+  onStartDragShape,
+  onEndDragShape,
+  onToggleShapes,
+  shapesOpen = false,
   onAddLight,
   onOpenCodeBuilder,
   onLoadPreset,
@@ -128,6 +153,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onExportDXF,
   onExportZip,
   onExportJSON,
+  onExportTlndr,
   onExportThreeJS,
   onOpenOptimizer,
   onRenderPreview,
@@ -144,6 +170,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   const { lang, setLang, t } = useI18n();
   const ps = getPanelStrings(lang);
   const [openMenu, setOpenMenu] = useState<'file' | 'add' | 'view' | 'lang' | null>(null);
+  const [isDraggingAddShape, setIsDraggingAddShape] = useState(false);
   const [langQuery, setLangQuery] = useState('');
   const barRef = useRef<HTMLElement | null>(null);
   const normalizedLangQuery = langQuery.trim().toLowerCase();
@@ -159,12 +186,14 @@ export const TopBar: React.FC<TopBarProps> = ({
     const close = (e: MouseEvent) => {
       if (barRef.current && !barRef.current.contains(e.target as Node)) {
         setOpenMenu(null);
+        setIsDraggingAddShape(false);
         setLangQuery('');
       }
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setOpenMenu(null);
+        setIsDraggingAddShape(false);
         setLangQuery('');
       }
     };
@@ -290,6 +319,18 @@ export const TopBar: React.FC<TopBarProps> = ({
               <div className="px-3 py-1 text-[10px] font-medium text-[#7e8592]">{t.exportSection}</div>
               <button
                 type="button"
+                data-testid="export-tlndr-btn"
+                className={dropdownItemClass}
+                onClick={() => {
+                  onExportTlndr();
+                  setOpenMenu(null);
+                }}
+              >
+                <Sparkles className="h-3.5 w-3.5 text-[#e87a2e]" />{' '}
+                {lang === 'az' ? 'Threelender Layihə (.tlndr) ★' : 'Threelender Native (.tlndr) ★'}
+              </button>
+              <button
+                type="button"
                 className={dropdownItemClass}
                 onClick={() => {
                   onOpenOptimizer();
@@ -406,7 +447,33 @@ export const TopBar: React.FC<TopBarProps> = ({
             <ChevronDown className="h-3 w-3 opacity-70" />
           </button>
           {openMenu === 'add' && (
-            <div className="absolute left-0 top-full mt-1 w-56 max-w-[calc(100vw-1rem)] max-h-[72dvh] overflow-y-auto studio-scroll rounded-md border border-[#363b45] bg-[#1e2026] py-1 shadow-xl z-50">
+            <div
+              className={`absolute left-0 top-full mt-1 w-60 max-w-[calc(100vw-1rem)] max-h-[72dvh] overflow-y-auto studio-scroll rounded-md border border-[#363b45] bg-[#1e2026] py-1 shadow-xl z-50 ${
+                isDraggingAddShape ? 'pointer-events-none opacity-0' : ''
+              }`}
+            >
+              {onToggleShapes && (
+                <>
+                  <button
+                    type="button"
+                    className={dropdownItemClass}
+                    onClick={() => {
+                      onToggleShapes();
+                      setOpenMenu(null);
+                    }}
+                  >
+                    <Shapes className="h-3.5 w-3.5 text-[#e87a2e]" />
+                    {lang === 'az'
+                      ? shapesOpen
+                        ? 'Fiqurlar Panelini Bağla'
+                        : 'Həndəsi Fiqurlar Paneli (Dart & At)'
+                      : shapesOpen
+                      ? 'Hide Shapes Panel'
+                      : 'Geometric Shapes Panel (Drag & Drop)'}
+                  </button>
+                  <div className="my-1 border-t border-[#30343d]" />
+                </>
+              )}
               {PRIMITIVE_GROUPS.map((group, gi) => (
                 <div key={group.key}>
                   {gi > 0 && <div className="my-1 border-t border-[#30343d]" />}
@@ -415,6 +482,20 @@ export const TopBar: React.FC<TopBarProps> = ({
                     <button
                       key={kind}
                       type="button"
+                      draggable
+                      onDragStart={(e) => {
+                        e.dataTransfer.setData(SHAPE_DRAG_MIME, kind);
+                        e.dataTransfer.setData('text/plain', kind);
+                        e.dataTransfer.effectAllowed = 'copy';
+                        onStartDragShape?.(kind);
+                        // Keep the source button mounted during the drag; hide the menu on the next frame
+                        window.requestAnimationFrame(() => setIsDraggingAddShape(true));
+                      }}
+                      onDragEnd={() => {
+                        setIsDraggingAddShape(false);
+                        setOpenMenu(null);
+                        onEndDragShape?.();
+                      }}
                       className={dropdownItemClass}
                       onClick={() => {
                         onAddPrimitive(kind);

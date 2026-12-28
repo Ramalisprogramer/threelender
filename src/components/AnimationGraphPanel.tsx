@@ -25,7 +25,7 @@ import { getGraphStrings } from '../i18n/graphStrings';
 
 interface AnimationGraphPanelProps {
   frame: number;
-  keyframes: KeyframeTrackPoint[];
+  keyframes: Array<Pick<KeyframeTrackPoint, 'frame' | 'easing' | 'bezier'>>;
   onSetFrame: (frame: number) => void;
   onUpdateSegmentEasing: (
     fromFrame: number,

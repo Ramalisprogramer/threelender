@@ -397,10 +397,11 @@ export function executeThreeJsShapeCode(code: string): CodeShapeExecutionResult 
 export function convertCodeShapeToSceneObjects(
   root: THREE.Group,
   baseName: string,
-  options: { normalizeSize?: boolean; maxSeparateMeshes?: number } = {}
+  options: { normalizeSize?: boolean; maxSeparateMeshes?: number; preserveTransforms?: boolean } = {}
 ): SceneObjectData[] {
   return convertObject3DToSceneObjects(root, baseName.trim() || 'ThreeJS_Shape', {
     normalizeSize: options.normalizeSize ?? true,
     maxSeparateMeshes: options.maxSeparateMeshes ?? 24,
+    preserveTransforms: options.preserveTransforms ?? false,
   });
 }

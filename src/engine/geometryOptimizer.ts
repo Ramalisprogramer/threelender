@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type {
+  CameraKeyframe,
   MaterialConfig,
   SceneLightData,
   SceneObjectData,
@@ -20,6 +21,18 @@ import {
   sanitizeIdentifier,
   type ThreeJsExportEntry,
 } from './threejsConverter';
+import {
+  buildAnimationCodeHelper,
+  buildAnimationUsageComment,
+  buildCameraDeclarationsCode,
+  buildCameraSampleHelper,
+  buildEasingCodeHelper,
+  resolveExportCamera,
+  roundCameraKeyframesForExport,
+  roundKeyframesForExport,
+  type CameraExportState,
+} from './animationExport';
+import { buildSkyExportCode } from './skyAndNeon';
 
 export type OptimizationMode =
   | 'lossless'
@@ -586,6 +599,10 @@ export interface F3DBinaryManifest {
   }[];
   lights?: SceneLightData[];
   world?: WorldSettings;
+  fps?: number;
+  camera?: CameraExportState;
+  cameraKeyframes?: ReturnType<typeof roundCameraKeyframesForExport>;
+  keyframes?: ReturnType<typeof roundKeyframesForExport>;
 }
 
 /**
@@ -663,10 +680,28 @@ function generateOptimizedCode(
   instancedGroups: Map<string, number[]>,
   settings: OptimizationSettings,
   lights?: SceneLightData[],
-  world?: WorldSettings
+  world?: WorldSettings,
+  cameraOpts?: {
+    camera?: CameraExportState;
+    cameraKeyframes?: CameraKeyframe[];
+    fps?: number;
+    includeCamera?: boolean;
+  }
 ): string {
   const isTs = format === 'ts';
   const prec = settings.floatPrecision;
+  const includeCamera = cameraOpts?.includeCamera ?? true;
+  const safeFps = Math.max(1, Number.isFinite(cameraOpts?.fps) ? Math.round(cameraOpts!.fps!) : 24);
+  const roundedCamKfs =
+    includeCamera && settings.includeKeyframes && cameraOpts?.cameraKeyframes && cameraOpts.cameraKeyframes.length > 0
+      ? roundCameraKeyframesForExport(cameraOpts.cameraKeyframes)
+      : [];
+  const hasCamKfs = roundedCamKfs.length > 0;
+  const resolvedCam = includeCamera
+    ? resolveExportCamera(cameraOpts?.camera, settings.includeKeyframes ? cameraOpts?.cameraKeyframes : undefined)
+    : null;
+  const hasObjectKfs = settings.includeKeyframes && items.some((it) => it.data.keyframes.length > 0);
+  const hasAnyAnim = hasObjectKfs || hasCamKfs;
   const hasCircularPrism = items.some(
     (it) =>
       it.report.mathShape &&
@@ -678,8 +713,24 @@ function generateOptimizedCode(
   const fnName = `createOptimized${sanitizeIdentifier(sceneName, 'Threelender')}`;
   const lines: string[] = [];
   lines.push(`// Threelender — Riyazi Optimallaşdırılmış Three.js ${isTs ? 'TypeScript' : 'JavaScript'} modulu`);
-  lines.push(`// Səhnə: ${sceneName} | Obyekt: ${items.length} | Paylaşılan material: ${uniqueMaterials.length}`);
+  lines.push(
+    `// Səhnə: ${sceneName} | Obyekt: ${items.length} | Paylaşılan material: ${uniqueMaterials.length}` +
+      (resolvedCam ? ` | Kamera: ${hasCamKfs ? `${roundedCamKfs.length} keyframe` : 'statik'}` : '') +
+      (hasAnyAnim ? ` | FPS: ${safeFps}` : '')
+  );
   lines.push(`import * as THREE from 'three';`);
+  if (hasAnyAnim) {
+    lines.push(`export const animationFps = ${safeFps};`);
+  }
+  if (resolvedCam || hasCamKfs) {
+    lines.push(...buildCameraDeclarationsCode(format, resolvedCam, roundedCamKfs));
+  }
+  const skyExport = settings.includeLightsAndWorld
+    ? buildSkyExportCode(format, world, false)
+    : { declarations: [], sceneLines: [] };
+  if (skyExport.declarations.length > 0) {
+    lines.push(...skyExport.declarations);
+  }
   lines.push('');
 
   if (hasCircularPrism) {
@@ -694,6 +745,9 @@ function generateOptimizedCode(
     if (world.fogEnabled) {
       lines.push(`  scene.fog = new THREE.FogExp2('${world.fogColor}', ${roundNum(world.fogDensity, 4)});`);
     }
+    if (skyExport.sceneLines.length > 0) {
+      lines.push(...skyExport.sceneLines);
+    }
   }
   lines.push(`  const root = new THREE.Group();`);
   lines.push(`  root.name = ${JSON.stringify(sceneName)};`);
@@ -705,11 +759,13 @@ function generateOptimizedCode(
     uniqueMaterials.forEach((m, mi) => {
       const usePhysical = m.clearcoat > 0 || m.transmission > 0;
       const cls = usePhysical ? 'MeshPhysicalMaterial' : 'MeshStandardMaterial';
+      const hasVC = items.some((it) => it.matIdx === mi && Boolean(it.geometry.getAttribute('color')));
       const props: string[] = [
         `color:'${m.color}'`,
         `roughness:${roundNum(m.roughness, 3)}`,
         `metalness:${roundNum(m.metalness, 3)}`,
       ];
+      if (hasVC) props.push(`vertexColors:true`);
       if (m.emissive && m.emissive !== '#000000' && m.emissiveIntensity > 0) {
         props.push(`emissive:'${m.emissive}'`, `emissiveIntensity:${roundNum(m.emissiveIntensity, 3)}`);
       }
@@ -739,6 +795,7 @@ function generateOptimizedCode(
     const pos = geo.getAttribute('position');
     const norm = geo.getAttribute('normal');
     const uv = geo.getAttribute('uv');
+    const col = geo.getAttribute('color');
     const idx = geo.getIndex();
     lines.push(`  const ${geoVar} = new THREE.BufferGeometry();`);
     lines.push(`  ${geoVar}.setAttribute('position', new THREE.BufferAttribute(new Float32Array([${formatArr(pos.array, prec)}]), 3));`);
@@ -747,6 +804,9 @@ function generateOptimizedCode(
     }
     if (uv && uv.count === pos.count) {
       lines.push(`  ${geoVar}.setAttribute('uv', new THREE.BufferAttribute(new Float32Array([${formatArr(uv.array, prec)}]), 2));`);
+    }
+    if (col && col.count === pos.count) {
+      lines.push(`  ${geoVar}.setAttribute('color', new THREE.BufferAttribute(new Float32Array([${formatArr(col.array, prec)}]), 3));`);
     }
     if (idx) {
       const idxType = pos.count > 65535 ? 'Uint32Array' : 'Uint16Array';
@@ -835,9 +895,31 @@ function generateOptimizedCode(
     lines.push(`}`);
   }
 
+  if (hasAnyAnim) {
+    lines.push('');
+    lines.push(buildEasingCodeHelper(format));
+  }
+  if (hasCamKfs) {
+    lines.push('');
+    lines.push(buildCameraSampleHelper(format));
+  }
   if (settings.includeKeyframes && keyframeSpecs.length > 0) {
     lines.push('');
-    lines.push(`export const keyframesData = ${JSON.stringify(keyframeSpecs)};`);
+    lines.push(
+      buildAnimationCodeHelper(format, safeFps, {
+        includeFps: false,
+        includeEasing: false,
+        includeUsageComment: false,
+      })
+    );
+    const kfType = isTs
+      ? ': { name: string; keyframes: { frame: number; position: [number, number, number]; rotation: [number, number, number]; scale: [number, number, number]; easing?: string; bezier?: number[] }[] }[]'
+      : '';
+    lines.push(`export const keyframesData${kfType} = ${JSON.stringify(roundKeyframesForExport(keyframeSpecs))};`);
+  }
+  if (hasAnyAnim || resolvedCam) {
+    lines.push('');
+    lines.push(buildAnimationUsageComment(fnName, Boolean(resolvedCam), hasObjectKfs, hasCamKfs));
   }
 
   return lines.join('\n') + '\n';
@@ -853,7 +935,12 @@ export function optimizeScene(
   mode: OptimizationMode,
   customOverride?: Partial<OptimizationSettings>,
   lights?: SceneLightData[],
-  world?: WorldSettings
+  world?: WorldSettings,
+  extraOptions?: {
+    camera?: CameraExportState;
+    cameraKeyframes?: CameraKeyframe[];
+    fps?: number;
+  }
 ): OptimizationResult {
   const basePreset = mode === 'custom' ? OPTIMIZATION_PRESETS.balanced : OPTIMIZATION_PRESETS[mode];
   const settings: OptimizationSettings = { ...basePreset, ...(customOverride ?? {}) };
@@ -908,8 +995,9 @@ export function optimizeScene(
     });
     const rawObjBytes = byteSize(rawObjJs);
 
-    // Register / share material
-    const mSig = materialSignature(data.material);
+    // Register / share material (separate vertex-colored meshes so colors don't bleed)
+    const hasVC = Boolean(geometry.getAttribute('color'));
+    const mSig = materialSignature(data.material) + (hasVC ? '|vc1' : '');
     let matIdx = matSigToIdx.get(mSig);
     if (matIdx === undefined || !settings.enableMaterialDedupe) {
       matIdx = uniqueMaterials.length;
@@ -940,7 +1028,7 @@ export function optimizeScene(
       : 1;
     const errorAbsLimit = settings.errorTolerance * diag;
 
-    if (settings.enableMathRecon) {
+    if (settings.enableMathRecon && !hasVC) {
       const rec = recognizeGeometryMath(geometry, {
         maxError: settings.errorTolerance,
         allowLathe: settings.enableLatheRecon,
@@ -1039,7 +1127,10 @@ export function optimizeScene(
       [{ data, report, geometry: finalGeo, matIdx: 0 }],
       [uniqueMaterials[matIdx]],
       new Map(),
-      { ...settings, includeLightsAndWorld: false, includeKeyframes: false }
+      { ...settings, includeLightsAndWorld: false, includeKeyframes: false },
+      undefined,
+      undefined,
+      { includeCamera: false }
     );
     report.optimizedBytes = byteSize(optObjJs);
     report.savingsPercent =
@@ -1082,6 +1173,13 @@ export function optimizeScene(
   const instancedGroupCount = Array.from(instancedGroups.values()).filter((a) => a.length >= 2).length;
 
   // Generate JS, TS, Three.js JSON
+  const safeFps = Math.max(1, Number.isFinite(extraOptions?.fps) ? Math.round(extraOptions!.fps!) : 24);
+  const camPass = {
+    camera: extraOptions?.camera,
+    cameraKeyframes: extraOptions?.cameraKeyframes,
+    fps: safeFps,
+    includeCamera: true,
+  };
   const jsCode = generateOptimizedCode(
     'js',
     sceneName,
@@ -1090,7 +1188,8 @@ export function optimizeScene(
     instancedGroups,
     settings,
     lights,
-    world
+    world,
+    camPass
   );
   const tsCode = generateOptimizedCode(
     'ts',
@@ -1100,7 +1199,8 @@ export function optimizeScene(
     instancedGroups,
     settings,
     lights,
-    world
+    world,
+    camPass
   );
 
   const optimizedEntries: ThreeJsExportEntry[] = processedItems.map((it) => ({
@@ -1109,8 +1209,12 @@ export function optimizeScene(
   }));
   const threeJson = generateThreeJsJSON(optimizedEntries, sceneName, {
     includeLightsAndWorld: settings.includeLightsAndWorld,
+    includeKeyframes: settings.includeKeyframes,
+    fps: safeFps,
     lights,
     world,
+    camera: extraOptions?.camera,
+    cameraKeyframes: extraOptions?.cameraKeyframes,
     pretty: false,
   });
 
@@ -1205,6 +1309,22 @@ export function optimizeScene(
     };
   });
 
+  const resolvedManifestCam = resolveExportCamera(
+    extraOptions?.camera,
+    settings.includeKeyframes ? extraOptions?.cameraKeyframes : undefined
+  );
+  const manifestCamKfs =
+    settings.includeKeyframes && extraOptions?.cameraKeyframes && extraOptions.cameraKeyframes.length > 0
+      ? roundCameraKeyframesForExport(extraOptions.cameraKeyframes)
+      : undefined;
+  const manifestObjKfs = settings.includeKeyframes
+    ? roundKeyframesForExport(
+        processedItems
+          .filter((it) => it.data.keyframes.length > 0)
+          .map((it) => ({ name: it.data.name, keyframes: it.data.keyframes }))
+      )
+    : [];
+
   const binaryBuffer = encodeF3DBinary(
     {
       sceneName,
@@ -1213,6 +1333,10 @@ export function optimizeScene(
       objects: manifestObjects,
       lights: settings.includeLightsAndWorld ? lights : undefined,
       world: settings.includeLightsAndWorld ? world : undefined,
+      fps: safeFps,
+      ...(resolvedManifestCam ? { camera: resolvedManifestCam } : {}),
+      ...(manifestCamKfs ? { cameraKeyframes: manifestCamKfs } : {}),
+      ...(manifestObjKfs.length > 0 ? { keyframes: manifestObjKfs } : {}),
     },
     meshChunks
   );

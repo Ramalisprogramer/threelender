@@ -10,6 +10,14 @@ export type PrimitiveKind =
   | 'plane'
   | 'capsule'
   | 'icosahedron'
+  | 'pyramid'
+  | 'prism'
+  | 'octahedron'
+  | 'dodecahedron'
+  | 'wedge'
+  | 'tube'
+  | 'hemisphere'
+  | 'ring'
   | 'vase'
   | 'gear'
   | 'arch'
@@ -74,6 +82,8 @@ export interface ModifierConfig {
   offset?: Vec3;
 }
 
+export type ObjectGlowMode = 'none' | 'neon' | 'lamp' | 'hologram' | 'pulse';
+
 export interface MaterialConfig {
   color: string;
   roughness: number;
@@ -86,6 +96,14 @@ export interface MaterialConfig {
   wireframe: boolean;
   flatShading: boolean;
   doubleSided: boolean;
+  /** Per-object luminous / neon effect mode */
+  glowMode?: ObjectGlowMode;
+  /** When true, attaches a real colored PointLight that moves with this object */
+  emitLight?: boolean;
+  /** Local emitted PointLight intensity (1..60) */
+  emitLightIntensity?: number;
+  /** Local emitted PointLight distance/range in meters (2..40) */
+  emitLightDistance?: number;
   mapDataUrl?: string;
   mapName?: string;
   mapFlipY?: boolean;
@@ -128,12 +146,31 @@ export interface KeyframeTrackPoint {
   bezier?: BezierControlPoints;
 }
 
+export interface CameraKeyframe {
+  frame: number;
+  position: Vec3;
+  target: Vec3;
+  fov?: number;
+  /** Interpolation curve leaving this camera keyframe toward the next one. Defaults to easeInOutQuad. */
+  easing?: KeyframeEasingType;
+  /** Used when easing is 'custom'. */
+  bezier?: BezierControlPoints;
+}
+
 export interface CustomGeometryData {
   positions: number[];
   normals?: number[];
   uvs?: number[];
   colors?: number[];
   indices?: number[];
+}
+
+export interface SceneGroupData {
+  id: string;
+  name: string;
+  collapsed?: boolean;
+  /** Optional parent group ID enabling nested groups (groups inside groups). */
+  parentGroupId?: string;
 }
 
 export interface SceneObjectData {
@@ -150,6 +187,8 @@ export interface SceneObjectData {
   material: MaterialConfig;
   modifiers: ModifierConfig[];
   keyframes: KeyframeTrackPoint[];
+  /** Optional group folder membership ID (links to SceneDocument.groups). */
+  groupId?: string;
   /** Stored when geometry has been directly edited via Edit Mode, Sculpt Mode, or Import. */
   customGeometry?: CustomGeometryData;
   /** Optional parametric overrides for primitive creation. */
@@ -191,6 +230,22 @@ export interface SceneLightData {
   penumbra?: number;
 }
 
+export type SkyPresetId =
+  | 'clear_day'
+  | 'golden_sunset'
+  | 'starry_night'
+  | 'cyber_dusk'
+  | 'overcast'
+  | 'deep_space'
+  | 'custom_image'
+  // Legacy preset aliases kept for backwards compatibility with saved JSON files
+  | 'blacksite'
+  | 'cyberpunk'
+  | 'sunset'
+  | 'daylight';
+
+export type SkySourceMode = 'preset' | 'custom_image';
+
 export interface WorldSettings {
   background: string;
   environmentIntensity: number;
@@ -202,6 +257,23 @@ export interface WorldSettings {
   showLightHelpers: boolean;
   exposure: number;
   envMapName?: string;
+  /** Global Sky Dome (built-in templates or custom imported 360° sky image/HDR) */
+  skyEnabled?: boolean;
+  skyMode?: SkySourceMode;
+  skyPreset?: SkyPresetId;
+  skyZenithColor?: string;
+  skyHorizonColor?: string;
+  skyRotation?: number; // degrees 0..360
+  skyBrightness?: number; // 0.2..2.5
+  skyCloudOpacity?: number; // 0..1
+  skyStarIntensity?: number; // 0..1
+  skyImageDataUrl?: string;
+  skyImageName?: string;
+  /** Real HDR UnrealBloom neon glow post-processing */
+  bloomEnabled?: boolean;
+  bloomStrength?: number;
+  bloomRadius?: number;
+  bloomThreshold?: number;
 }
 
 export interface TimelineSettings {
@@ -217,11 +289,13 @@ export interface SceneDocument {
   version: number;
   name: string;
   objects: SceneObjectData[];
+  groups?: SceneGroupData[];
   lights: SceneLightData[];
   world: WorldSettings;
   startFrame: number;
   endFrame: number;
   fps: number;
+  cameraKeyframes?: CameraKeyframe[];
 }
 
 export interface MeshStats {

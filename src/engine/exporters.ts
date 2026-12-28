@@ -17,7 +17,8 @@ import {
   parse3DSBuffer,
   parseDXFText,
 } from './cadFormats';
-import type { SceneObjectData } from '../types/studio';
+import type { CameraKeyframe, SceneObjectData } from '../types/studio';
+import { buildCameraNodeForExport, type CameraExportState } from './animationExport';
 
 function triggerDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -30,11 +31,39 @@ function triggerDownload(blob: Blob, filename: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function exportSceneToGLB(exportRoot: THREE.Object3D, filename = 'threelender-scene.glb'): Promise<void> {
+export function exportSceneToGLB(
+  exportRoot: THREE.Object3D,
+  filename = 'threelender-scene.glb',
+  animations: THREE.AnimationClip[] = [],
+  cameraOpts?: {
+    camera?: CameraExportState;
+    cameraKeyframes?: CameraKeyframe[];
+  }
+): Promise<void> {
   return new Promise((resolve, reject) => {
     const exporter = new GLTFExporter();
+    const opts: Record<string, unknown> = { binary: true };
+    if (animations.length > 0) {
+      opts.animations = animations;
+    }
+
+    let rootToExport: THREE.Object3D = exportRoot;
+    const camNode = cameraOpts
+      ? buildCameraNodeForExport(cameraOpts.camera, cameraOpts.cameraKeyframes, 'Threelender_Camera')
+      : null;
+    if (camNode) {
+      const wrapper = new THREE.Group();
+      wrapper.name = exportRoot.name || 'Threelender_Scene';
+      // Shallow clone children recursively sharing geometries/materials to avoid mutating the live group
+      exportRoot.children.forEach((child) => {
+        wrapper.add(child.clone(true));
+      });
+      wrapper.add(camNode);
+      rootToExport = wrapper;
+    }
+
     exporter.parse(
-      exportRoot,
+      rootToExport,
       (result) => {
         if (result instanceof ArrayBuffer) {
           triggerDownload(new Blob([result], { type: 'model/gltf-binary' }), filename);
@@ -45,7 +74,7 @@ export function exportSceneToGLB(exportRoot: THREE.Object3D, filename = 'threele
         resolve();
       },
       (err) => reject(err),
-      { binary: true }
+      opts
     );
   });
 }
