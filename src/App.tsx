@@ -813,9 +813,10 @@ export default function App() {
     [commitScene, lang, showToast]
   );
 
-  // Connect dev-only Threelender MCP bridge so external AI/MCP tools can control scene, grouping, and animation
+  // Connect Threelender MCP bridge in dev server OR Tauri v2 desktop app so external AI/MCP tools can control scene, grouping, and animation
   useEffect(() => {
-    if (!import.meta.env.DEV) return;
+    const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+    if (!import.meta.env.DEV && !isTauri) return;
     return startThreelenderMcpBridge(
       () => sceneDocRef.current,
       (updater) => {

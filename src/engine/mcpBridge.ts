@@ -563,15 +563,20 @@ export function startThreelenderMcpBridge(
     }
   };
 
+  const apiBase =
+    typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+      ? 'http://127.0.0.1:3847'
+      : '';
+
   const poll = async () => {
     if (stopped) return;
     try {
-      const res = await fetch('/api/mcp/poll');
+      const res = await fetch(`${apiBase}/api/mcp/poll`);
       if (res.ok) {
         const data = (await res.json()) as { commands?: McpCommand[] };
         for (const cmd of data.commands || []) {
           const result = execute(cmd);
-          await fetch('/api/mcp/result', {
+          await fetch(`${apiBase}/api/mcp/result`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ id: cmd.id, result }),
@@ -579,7 +584,7 @@ export function startThreelenderMcpBridge(
         }
       }
     } catch {
-      // Dev server not reachable (e.g. production build) — ignore quietly.
+      // Dev server / desktop MCP bridge not reachable — ignore quietly.
     }
   };
 

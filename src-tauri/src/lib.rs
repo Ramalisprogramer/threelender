@@ -1,6 +1,12 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::State;
 
 #[derive(Default)]
@@ -14,7 +20,22 @@ struct StartupTlndrPayload {
     bytes: Vec<u8>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct PendingMcpCmd {
+    id: String,
+    action: String,
+    params: Value,
+}
+
+#[derive(Default)]
+struct McpBridgeState {
+    seq: u64,
+    queue: Vec<PendingMcpCmd>,
+    waiters: HashMap<String, mpsc::Sender<Value>>,
+}
+
 const MAX_STARTUP_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MCP_BIND_ADDR: &str = "127.0.0.1:3847";
 
 #[tauri::command]
 fn take_startup_tlndr(state: State<'_, StartupFileState>) -> Option<StartupTlndrPayload> {
@@ -53,9 +74,188 @@ fn find_startup_tlndr_arg() -> Option<PathBuf> {
     None
 }
 
+fn write_http_response(stream: &mut TcpStream, status: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\n\
+         Content-Type: application/json\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Access-Control-Allow-Headers: Content-Type\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{body}",
+        body.as_bytes().len()
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::with_capacity(4096);
+    let mut temp = [0u8; 2048];
+    let header_end;
+    loop {
+        let n = stream.read(&mut temp).ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&temp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+        if buf.len() > 64 * 1024 {
+            return None;
+        }
+    }
+
+    let header_str = std::str::from_utf8(&buf[..header_end]).ok()?;
+    let mut lines = header_str.split("\r\n");
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.split('?').next().unwrap_or("/").to_string();
+
+    let mut content_length: usize = 0;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    let max_body = 4 * 1024 * 1024;
+    if content_length > max_body {
+        return None;
+    }
+
+    while buf.len() < header_end + content_length {
+        let n = stream.read(&mut temp).ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&temp[..n]);
+    }
+
+    let body_end = (header_end + content_length).min(buf.len());
+    let body = String::from_utf8_lossy(&buf[header_end..body_end]).into_owned();
+    Some((method, path, body))
+}
+
+fn handle_mcp_client(mut stream: TcpStream, state: Arc<Mutex<McpBridgeState>>) {
+    let Some((method, path, body)) = read_http_request(&mut stream) else {
+        return;
+    };
+
+    if method == "OPTIONS" {
+        write_http_response(&mut stream, "204 No Content", "");
+        return;
+    }
+
+    match (method.as_str(), path.as_str()) {
+        ("GET", "/api/mcp/poll") => {
+            let cmds = if let Ok(mut st) = state.lock() {
+                std::mem::take(&mut st.queue)
+            } else {
+                Vec::new()
+            };
+            let json_body = json!({ "commands": cmds }).to_string();
+            write_http_response(&mut stream, "200 OK", &json_body);
+        }
+        ("POST", "/api/mcp/result") => {
+            let Ok(val) = serde_json::from_str::<Value>(&body) else {
+                write_http_response(&mut stream, "400 Bad Request", r#"{"error":"Invalid JSON"}"#);
+                return;
+            };
+            let id = val.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let result = val.get("result").cloned().unwrap_or(Value::Null);
+            if let Ok(mut st) = state.lock() {
+                if let Some(tx) = st.waiters.remove(id) {
+                    let _ = tx.send(result);
+                }
+            }
+            write_http_response(&mut stream, "200 OK", r#"{"ok":true}"#);
+        }
+        ("POST", "/api/mcp/command") => {
+            let Ok(val) = serde_json::from_str::<Value>(&body) else {
+                write_http_response(&mut stream, "400 Bad Request", r#"{"error":"Invalid JSON"}"#);
+                return;
+            };
+            let action = val
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if action.is_empty() {
+                write_http_response(&mut stream, "400 Bad Request", r#"{"error":"Missing action"}"#);
+                return;
+            }
+            let params = val
+                .get("params")
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+
+            let (tx, rx) = mpsc::channel::<Value>();
+            let id = if let Ok(mut st) = state.lock() {
+                st.seq += 1;
+                let id = format!("mcp_{}", st.seq);
+                st.waiters.insert(id.clone(), tx);
+                st.queue.push(PendingMcpCmd {
+                    id: id.clone(),
+                    action,
+                    params,
+                });
+                id
+            } else {
+                write_http_response(&mut stream, "500 Internal Server Error", r#"{"error":"Lock failed"}"#);
+                return;
+            };
+
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(result) => {
+                    write_http_response(&mut stream, "200 OK", &result.to_string());
+                }
+                Err(_) => {
+                    if let Ok(mut st) = state.lock() {
+                        st.waiters.remove(&id);
+                    }
+                    write_http_response(&mut stream, "504 Gateway Timeout", r#"{"error":"TIMEOUT"}"#);
+                }
+            }
+        }
+        ("GET", "/api/mcp/health") => {
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                r#"{"ok":true,"service":"threelender-desktop-mcp","port":3847}"#,
+            );
+        }
+        _ => {
+            write_http_response(&mut stream, "404 Not Found", r#"{"error":"Not Found"}"#);
+        }
+    }
+}
+
+fn spawn_mcp_http_server() {
+    let state = Arc::new(Mutex::new(McpBridgeState::default()));
+    std::thread::spawn(move || {
+        let Ok(listener) = TcpListener::bind(MCP_BIND_ADDR) else {
+            return;
+        };
+        for conn in listener.incoming().flatten() {
+            let st = Arc::clone(&state);
+            std::thread::spawn(move || handle_mcp_client(conn, st));
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let startup_path = find_startup_tlndr_arg();
+    spawn_mcp_http_server();
 
     tauri::Builder::default()
         .manage(StartupFileState {
