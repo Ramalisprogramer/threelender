@@ -9,13 +9,14 @@ This guide explains how any AI assistant or MCP client can connect to and contro
 Copy and paste the block below directly into your AI assistant when giving it control over Threelender:
 
 ```text
-You are controlling **Threelender**, a live 3D modeling and animation studio running in the user's browser at http://localhost:3000.
+You are controlling **Threelender**, a live 3D modeling and animation studio running either as the **Tauri v2 Desktop App** or in the user's browser at http://localhost:3000.
 
 ### Transport
 Send commands either through the Threelender MCP tools (if configured) or via HTTP POST:
-- Endpoint: POST http://127.0.0.1:3000/api/mcp/command
-- Header: Content-Type: application/json
-- Body: { "action": "<action_name>", "params": { ... } }
+- **Desktop `.exe` Endpoint:** `POST http://127.0.0.1:3847/api/mcp/command` (`GET http://127.0.0.1:3847/api/mcp/health`)
+- **Vite Dev Server Endpoint:** `POST http://127.0.0.1:3000/api/mcp/command`
+- Header: `Content-Type: application/json`
+- Body: `{ "action": "<action_name>", "params": { ... } }`
 
 ### Coordinate & Unit Conventions
 - Right-handed Y-up coordinate system (Y = up, X = right, Z = toward viewer).
@@ -89,6 +90,7 @@ Note: Each keyframe's easing controls the transition FROM that keyframe TO the n
 ## 2. Architecture
 
 - **Threelender App:** `C:\Users\User\Downloads\threelender`
+- **Desktop `.exe` MCP Bridge (Rust / Tauri v2):** `http://127.0.0.1:3847/api/mcp` (`GET /api/mcp/health`)
 - **Vite Dev Server & MCP Bridge:** `http://127.0.0.1:3000/api/mcp`
 - **MCP Server (stdio):** `C:\MCP\Threelender-MCP\server.py`
 - **Python Runtime (with `mcp` & `httpx`):** `C:\MCP\Blender-MCP\.venv\Scripts\python.exe`
@@ -98,14 +100,14 @@ AI / MCP Client  --(stdio)-->  C:\MCP\Threelender-MCP\server.py
                                       |
                                  (HTTP POST)
                                       v
-                        http://127.0.0.1:3000/api/mcp/command
+      Desktop .exe: http://127.0.0.1:3847/api/mcp/command
+      Vite dev:     http://127.0.0.1:3000/api/mcp/command
                                       |
-                                (Vite middleware)
                                       v
-                     Threelender Browser Tab (src/engine/mcpBridge.ts)
+                Threelender Frontend (src/engine/mcpBridge.ts)
 ```
 
-> **Important:** You **must** run `npm run dev` (not `npx serve dist`). The `/api/mcp/*` bridge runs only as a Vite dev-server middleware. Production builds skip polling automatically.
+> **Note:** MCP works natively inside the **Tauri v2 Desktop `.exe`** (`127.0.0.1:3847`) with zero Vite/Node required, and also inside **`npm run dev`** (`127.0.0.1:3000`).
 
 ---
 
