@@ -266,15 +266,40 @@ fn tlndr_brotli_compress(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+struct BoundedWriter {
+    buf: Vec<u8>,
+    max: usize,
+}
+
+impl Write for BoundedWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.max {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "DECOMPRESSION_LIMIT_EXCEEDED",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[tauri::command]
 fn tlndr_brotli_decompress(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     if bytes.is_empty() || bytes.len() > MAX_STARTUP_FILE_BYTES as usize {
         return Err("INVALID_SIZE".to_string());
     }
-    let mut out = Vec::new();
+    let mut out = BoundedWriter {
+        buf: Vec::new(),
+        max: MAX_STARTUP_FILE_BYTES as usize,
+    };
     brotli::BrotliDecompress(&mut bytes.as_slice(), &mut out)
         .map_err(|e| format!("BROTLI_DECOMPRESS_ERROR:{e}"))?;
-    Ok(out)
+    Ok(out.buf)
 }
 
 #[tauri::command]
@@ -294,11 +319,14 @@ fn tlndr_lzma2_decompress(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
     if bytes.is_empty() || bytes.len() > MAX_STARTUP_FILE_BYTES as usize {
         return Err("INVALID_SIZE".to_string());
     }
-    let mut out = Vec::new();
+    let mut out = BoundedWriter {
+        buf: Vec::new(),
+        max: MAX_STARTUP_FILE_BYTES as usize,
+    };
     let mut cursor = std::io::Cursor::new(bytes.as_slice());
     lzma_rs::lzma2_decompress(&mut cursor, &mut out)
         .map_err(|e| format!("LZMA2_DECOMPRESS_ERROR:{e}"))?;
-    Ok(out)
+    Ok(out.buf)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

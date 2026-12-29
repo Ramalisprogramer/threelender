@@ -742,7 +742,7 @@ async function compressDeflateRaw(data: Uint8Array): Promise<{ compressed: boole
       const writer = cs.writable.getWriter();
       const copy = new Uint8Array(data.byteLength);
       copy.set(data);
-      void writer.write(copy).then(() => writer.close());
+      void writer.write(copy).then(() => writer.close()).catch(() => {});
       const resp = new Response(cs.readable);
       const outBuf = await resp.arrayBuffer();
       const out = new Uint8Array(outBuf);

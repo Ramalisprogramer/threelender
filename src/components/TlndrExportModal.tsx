@@ -24,36 +24,6 @@ interface TlndrExportModalProps {
   onClose: () => void;
 }
 
-const LEVEL_META: Record<
-  TlndrOptimizationLevel,
-  { labelEn: string; labelAz: string; descEn: string; descAz: string }
-> = {
-  lossless: {
-    labelEn: 'Lossless',
-    labelAz: 'İtkisiz',
-    descEn: '100% original Float32 vertices & exact geometry.',
-    descAz: '100% orijinal Float32 dəqiqlik və dəyişməz həndəsə.',
-  },
-  balanced: {
-    labelEn: 'Balanced',
-    labelAz: 'Balanslı',
-    descEn: 'Restores simple primitives, welds vertices & strips zero UVs.',
-    descAz: 'Sadə fiqurları parametrik saxlayır, vertex weld və boş UV təmizləmə.',
-  },
-  maximum: {
-    labelEn: 'Maximum',
-    labelAz: 'Maksimum',
-    descEn: 'Adds Uint16 position quantization for compact archives.',
-    descAz: 'Uint16 koordinat kvantlaşdırması ilə daha kiçik arxiv.',
-  },
-  super: {
-    labelEn: 'Super',
-    labelAz: 'Super',
-    descEn: 'Full parametric recognition + Q16 + vertex colors & skybox kept.',
-    descAz: 'Tam parametrik tanıma + Q16 + bütün rənglər və skybox qorunur.',
-  },
-};
-
 export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
   open,
   sceneDoc,

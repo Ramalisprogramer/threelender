@@ -169,7 +169,10 @@ export function renderSequenceToVideo(
     }
 
     let settled = false;
+    let cleanedUp = false;
     const cleanupStream = () => {
+      if (cleanedUp) return;
+      cleanedUp = true;
       stream.getTracks().forEach((t) => t.stop());
       onFinishSession?.();
     };
