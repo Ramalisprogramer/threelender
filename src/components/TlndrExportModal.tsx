@@ -328,7 +328,8 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
                 </span>
                 <div className="flex items-center gap-1 rounded border border-[#2c3039] bg-[#121418] p-0.5">
                   {([
-                    { id: 'auto', label: 'Brotli-11' },
+                    { id: 'auto', label: 'Auto' },
+                    { id: 'brotli', label: 'Brotli-11' },
                     { id: 'lzma2', label: 'LZMA2' },
                     { id: 'deflate', label: 'DEFLATE' },
                   ] as const).map((c) => (
@@ -348,6 +349,23 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
                   ))}
                 </div>
               </div>
+
+              {preview && (
+                <div className="flex items-center justify-between text-[10px] font-mono text-[#9aa0ab]">
+                  <span>
+                    Manifest:{' '}
+                    <span className="text-[#8ee3b0]">
+                      {(['Raw', 'DEFLATE', 'Brotli-11', 'LZMA2'] as const)[preview.stats.manifestCompFlag] ?? 'Raw'}
+                    </span>
+                  </span>
+                  <span>
+                    Binary:{' '}
+                    <span className="text-[#8ee3b0]">
+                      {(['Raw', 'DEFLATE', 'Brotli-11', 'LZMA2'] as const)[preview.stats.binCompFlag] ?? 'Raw'}
+                    </span>
+                  </span>
+                </div>
+              )}
 
               {/* Guardrail fallback indicator */}
               {preview && preview.stats.guardrailFallbacks.reasons.length > 0 && (

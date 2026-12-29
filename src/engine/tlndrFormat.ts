@@ -789,9 +789,6 @@ async function compressBlock(
   isSuper: boolean
 ): Promise<{ flag: TlndrCompFlag; bytes: Uint8Array }> {
   if (data.byteLength === 0) return { flag: 0, bytes: data };
-  const effective: TlndrEntropyCodec =
-    codec === 'auto' ? (isSuper ? 'brotli' : 'deflate') : codec;
-
   let bestFlag: TlndrCompFlag = 0;
   let bestBytes: Uint8Array = data;
   const consider = (flag: TlndrCompFlag, candidate: Uint8Array | null) => {
@@ -800,6 +797,17 @@ async function compressBlock(
       bestBytes = candidate;
     }
   };
+
+  if (codec === 'auto' && isSuper) {
+    // Race all available lossless codecs independently for this block and keep strictly the smallest
+    consider(2, await compressBrotliViaTauri(data));
+    consider(3, await compressLzma2ViaTauri(data));
+    const def = await compressDeflateRaw(data);
+    if (def.compressed) consider(1, def.bytes);
+    return { flag: bestFlag, bytes: bestBytes };
+  }
+
+  const effective: TlndrEntropyCodec = codec === 'auto' ? 'deflate' : codec;
 
   if (effective === 'lzma2') {
     consider(3, await compressLzma2ViaTauri(data));
