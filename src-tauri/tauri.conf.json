@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Threelender",
-  "version": "1.0.1",
+  "version": "1.0.4",
   "identifier": "io.threelender.studio",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -42,6 +42,60 @@
         "name": "Threelender Project",
         "description": "Threelender 3D Scene Project (.tlndr)",
         "mimeType": "application/x-threelender"
+      },
+      {
+        "ext": ["glb"],
+        "name": "Threelender GLB Model",
+        "description": "Binary glTF 3D Model (.glb)",
+        "mimeType": "model/gltf-binary"
+      },
+      {
+        "ext": ["gltf"],
+        "name": "Threelender glTF Model",
+        "description": "glTF 3D Model (.gltf)",
+        "mimeType": "model/gltf+json"
+      },
+      {
+        "ext": ["obj"],
+        "name": "Threelender OBJ Model",
+        "description": "Wavefront OBJ 3D Model (.obj)",
+        "mimeType": "model/obj"
+      },
+      {
+        "ext": ["stl"],
+        "name": "Threelender STL Model",
+        "description": "Stereolithography 3D Model (.stl)",
+        "mimeType": "model/stl"
+      },
+      {
+        "ext": ["ply"],
+        "name": "Threelender PLY Model",
+        "description": "Polygon 3D Model (.ply)",
+        "mimeType": "application/octet-stream"
+      },
+      {
+        "ext": ["fbx"],
+        "name": "Threelender FBX Model",
+        "description": "Autodesk FBX 3D Model (.fbx)",
+        "mimeType": "application/octet-stream"
+      },
+      {
+        "ext": ["dae"],
+        "name": "Threelender DAE Model",
+        "description": "COLLADA 3D Model (.dae)",
+        "mimeType": "model/vnd.collada+xml"
+      },
+      {
+        "ext": ["3ds"],
+        "name": "Threelender 3DS Model",
+        "description": "Autodesk 3D Studio Model (.3ds)",
+        "mimeType": "application/x-3ds"
+      },
+      {
+        "ext": ["dxf"],
+        "name": "Threelender DXF Model",
+        "description": "AutoCAD DXF 3D Drawing (.dxf)",
+        "mimeType": "image/vnd.dxf"
       }
     ],
     "windows": {

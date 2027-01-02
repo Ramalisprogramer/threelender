@@ -337,6 +337,14 @@ export const TlndrExportModal: React.FC<TlndrExportModalProps> = ({
                 </div>
               )}
 
+              {entropyCodec !== 'deflate' && (
+                <p className="text-[10px] leading-snug text-[#93c5fd]/90">
+                  {isAz
+                    ? 'Qeyd: Brotli-11 / LZMA2 faylları yalnız Desktop (Tauri) versiyasında açılır. Veb-brauzer uyğunluğu üçün DEFLATE seçin.'
+                    : 'Note: Brotli-11 / LZMA2 files require Desktop (Tauri) to open. Choose DEFLATE for web browser compatibility.'}
+                </p>
+              )}
+
               {/* Guardrail fallback indicator */}
               {preview && preview.stats.guardrailFallbacks.reasons.length > 0 && (
                 <div className="rounded border border-[#3a414e] bg-[#141820] px-2.5 py-1.5 text-[10px] text-[#93c5fd]">

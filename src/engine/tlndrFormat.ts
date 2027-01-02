@@ -695,10 +695,13 @@ async function compressBrotliViaTauri(data: Uint8Array): Promise<Uint8Array | nu
   return null;
 }
 
-async function decompressBrotliViaTauri(data: Uint8Array): Promise<Uint8Array> {
+async function decompressBrotliViaTauri(data: Uint8Array, maxBytes?: number): Promise<Uint8Array> {
   if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
     const { invoke } = await import('@tauri-apps/api/core');
-    const out = await invoke<number[]>('tlndr_brotli_decompress', { bytes: Array.from(data) });
+    const out = await invoke<number[]>('tlndr_brotli_decompress', {
+      bytes: Array.from(data),
+      maxBytes: typeof maxBytes === 'number' ? maxBytes : null,
+    });
     return new Uint8Array(out);
   }
   const zlib = await getNodeZlib();
@@ -725,10 +728,13 @@ async function compressLzma2ViaTauri(data: Uint8Array): Promise<Uint8Array | nul
   return null;
 }
 
-async function decompressLzma2ViaTauri(data: Uint8Array): Promise<Uint8Array> {
+async function decompressLzma2ViaTauri(data: Uint8Array, maxBytes?: number): Promise<Uint8Array> {
   if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
     const { invoke } = await import('@tauri-apps/api/core');
-    const out = await invoke<number[]>('tlndr_lzma2_decompress', { bytes: Array.from(data) });
+    const out = await invoke<number[]>('tlndr_lzma2_decompress', {
+      bytes: Array.from(data),
+      maxBytes: typeof maxBytes === 'number' ? maxBytes : null,
+    });
     return new Uint8Array(out);
   }
   throw new Error('TLNDR_LZMA2_REQUIRES_DESKTOP');
@@ -770,7 +776,7 @@ async function decompressDeflateRaw(data: Uint8Array): Promise<Uint8Array> {
     const writer = ds.writable.getWriter();
     const copy = new Uint8Array(data.byteLength);
     copy.set(data);
-    void writer.write(copy).then(() => writer.close());
+    void writer.write(copy).then(() => writer.close()).catch(() => {});
     const resp = new Response(ds.readable);
     const outBuf = await resp.arrayBuffer();
     return new Uint8Array(outBuf);
@@ -831,11 +837,11 @@ async function compressBlock(
   return { flag: bestFlag, bytes: bestBytes };
 }
 
-async function decompressBlock(data: Uint8Array, flag: number): Promise<Uint8Array> {
+async function decompressBlock(data: Uint8Array, flag: number, maxBytes?: number): Promise<Uint8Array> {
   if (flag === 0) return data;
   if (flag === 1) return decompressDeflateRaw(data);
-  if (flag === 2) return decompressBrotliViaTauri(data);
-  if (flag === 3) return decompressLzma2ViaTauri(data);
+  if (flag === 2) return decompressBrotliViaTauri(data, maxBytes);
+  if (flag === 3) return decompressLzma2ViaTauri(data, maxBytes);
   throw new Error(`TLNDR_UNSUPPORTED_COMP_FLAG:${flag}`);
 }
 
@@ -1905,8 +1911,8 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
 
     const mRaw = new Uint8Array(buffer, TLNDR_V2_HEADER_BYTES, manifestCompLen);
     const bRaw = new Uint8Array(buffer, TLNDR_V2_HEADER_BYTES + manifestCompLen, binCompLen);
-    const mBytes = await decompressBlock(mRaw, manifestCompFlag);
-    const bBytes = binUncompLen > 0 ? await decompressBlock(bRaw, binCompFlag) : new Uint8Array(0);
+    const mBytes = await decompressBlock(mRaw, manifestCompFlag, manifestUncompLen);
+    const bBytes = binUncompLen > 0 ? await decompressBlock(bRaw, binCompFlag, binUncompLen) : new Uint8Array(0);
     if (mBytes.byteLength !== manifestUncompLen || bBytes.byteLength !== binUncompLen) {
       throw new Error('TLNDR_CORRUPT_PAYLOAD');
     }
@@ -1923,7 +1929,7 @@ export async function decodeTlndr(buffer: ArrayBuffer): Promise<TlndrDecodeResul
       throw new Error('TLNDR_PAYLOAD_SIZE_INVALID');
     }
     const rawBody = new Uint8Array(buffer, 12);
-    const payload = await decompressBlock(rawBody, compFlag);
+    const payload = await decompressBlock(rawBody, compFlag, expectedUncompressed);
     if (payload.byteLength < 8 || payload.byteLength > MAX_TLNDR_UNCOMPRESSED_BYTES) {
       throw new Error('TLNDR_CORRUPT_PAYLOAD');
     }

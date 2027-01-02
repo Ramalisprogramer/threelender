@@ -469,61 +469,6 @@ export default function App() {
     return () => window.clearTimeout(id);
   }, [sceneDoc]);
 
-  // Load .tlndr file passed via OS file association / command line when running inside Tauri desktop app
-  useEffect(() => {
-    if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
-    let cancelled = false;
-    void import('@tauri-apps/api/core')
-      .then(({ invoke }) =>
-        invoke<{ name: string; bytes: number[] } | null>('take_startup_tlndr')
-      )
-      .then(async (payload) => {
-        if (cancelled || !payload || !Array.isArray(payload.bytes) || payload.bytes.length < 12) {
-          return;
-        }
-        const raw = new Uint8Array(payload.bytes);
-        const ab = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
-        const decoded = await decodeTlndr(ab);
-        if (cancelled) return;
-        pendingDragSnapshotRef.current = null;
-        historyRef.current.clear();
-        forceHistoryTick((tick) => tick + 1);
-        sceneDocRef.current = decoded.doc;
-        setSceneDoc(decoded.doc);
-        setCurrentFrame(decoded.doc.startFrame);
-        setIsPlaying(false);
-        setSelectedId(decoded.doc.objects[0]?.id ?? null);
-        setMode('object');
-        if (decoded.camera) {
-          const cam = decoded.camera;
-          window.setTimeout(() => {
-            viewportRef.current?.applyCameraState(cam.position, cam.target, cam.fov);
-          }, 80);
-        }
-        const kb = (decoded.stats.compressedBytes / 1024).toFixed(1);
-        const rec = recordRecent({
-          name: decoded.doc.name,
-          fileName: payload.name,
-          kind: 'tlndr',
-          objectCount: decoded.doc.objects.length,
-          sizeBytes: decoded.stats.compressedBytes,
-        });
-        setRecents(rec.updated);
-        void saveRecentTlndrBlob(rec.activeId, ab);
-        showToast(
-          lang === 'az'
-            ? `${payload.name} yükləndi (${decoded.doc.objects.length} obyekt · ${kb} KB)`
-            : `${payload.name} loaded (${decoded.doc.objects.length} objects · ${kb} KB)`
-        );
-      })
-      .catch(() => {
-        // Ignore if not running inside desktop shell or startup file is invalid
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [lang, setSelectedId, showToast]);
-
   const commitScene = useCallback(
     (
       updater: (prev: SceneDocument) => SceneDocument,
@@ -543,6 +488,105 @@ export default function App() {
     },
     []
   );
+
+  // Load any supported 3D file (.tlndr, .glb, .gltf, .obj, .stl, .ply, .fbx, .dae, .3ds, .dxf)
+  // passed via OS file association / command line when running inside Tauri desktop app
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+    let cancelled = false;
+    void import('@tauri-apps/api/core')
+      .then(({ invoke }) =>
+        invoke<{
+          name: string;
+          bytes: number[];
+          companions?: { name: string; bytes: number[] }[];
+        } | null>('take_startup_file')
+      )
+      .then(async (payload) => {
+        if (cancelled || !payload || !Array.isArray(payload.bytes) || payload.bytes.length === 0) {
+          return;
+        }
+        const raw = new Uint8Array(payload.bytes);
+        const ab = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+        const lower = payload.name.toLowerCase();
+
+        if (lower.endsWith(TLNDR_EXTENSION)) {
+          if (payload.bytes.length < 12) return;
+          const decoded = await decodeTlndr(ab);
+          if (cancelled) return;
+          pendingDragSnapshotRef.current = null;
+          historyRef.current.clear();
+          forceHistoryTick((tick) => tick + 1);
+          sceneDocRef.current = decoded.doc;
+          setSceneDoc(decoded.doc);
+          setCurrentFrame(decoded.doc.startFrame);
+          setIsPlaying(false);
+          setSelectedId(decoded.doc.objects[0]?.id ?? null);
+          setMode('object');
+          if (decoded.camera) {
+            const cam = decoded.camera;
+            window.setTimeout(() => {
+              viewportRef.current?.applyCameraState(cam.position, cam.target, cam.fov);
+            }, 80);
+          }
+          const kb = (decoded.stats.compressedBytes / 1024).toFixed(1);
+          const rec = recordRecent({
+            name: decoded.doc.name,
+            fileName: payload.name,
+            kind: 'tlndr',
+            objectCount: decoded.doc.objects.length,
+            sizeBytes: decoded.stats.compressedBytes,
+          });
+          setRecents(rec.updated);
+          void saveRecentTlndrBlob(rec.activeId, ab);
+          showToast(
+            lang === 'az'
+              ? `${payload.name} yükləndi (${decoded.doc.objects.length} obyekt · ${kb} KB)`
+              : `${payload.name} loaded (${decoded.doc.objects.length} objects · ${kb} KB)`
+          );
+          return;
+        }
+
+        const mainFile = new File([ab], payload.name);
+        const companionFiles = Array.isArray(payload.companions)
+          ? payload.companions.map((c) => {
+              const cRaw = new Uint8Array(c.bytes);
+              const cAb = cRaw.buffer.slice(cRaw.byteOffset, cRaw.byteOffset + cRaw.byteLength);
+              return new File([cAb], c.name);
+            })
+          : [];
+
+        const report = await importModelFileWithReport(mainFile, companionFiles);
+        if (cancelled) return;
+        if (report.objects.length === 0) {
+          showToast(
+            report.warnings[0]
+              ? localizeEngineMessage(report.warnings[0], lang)
+              : t.toastNoMeshInFile
+          );
+          return;
+        }
+        commitScene((prev) => ({
+          ...prev,
+          objects: [...prev.objects, ...report.objects],
+        }));
+        setSelectedId(report.objects[0].id);
+        setMode('object');
+        const warnSuffix =
+          report.warnings.length > 0
+            ? ` · ${localizeEngineMessage(report.warnings[0], lang)}`
+            : '';
+        showToast(
+          `${report.format}: ${payload.name} (${report.objects.length} ${t.objectsAdded})${warnSuffix}`
+        );
+      })
+      .catch(() => {
+        // Ignore if not running inside desktop shell or startup file is invalid
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [commitScene, lang, setSelectedId, showToast, t.objectsAdded, t.toastNoMeshInFile]);
 
   const handleUndo = useCallback(() => {
     pendingDragSnapshotRef.current = null;

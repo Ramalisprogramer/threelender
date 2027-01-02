@@ -20,6 +20,19 @@ struct StartupTlndrPayload {
     bytes: Vec<u8>,
 }
 
+#[derive(Serialize)]
+struct StartupFileEntry {
+    name: String,
+    bytes: Vec<u8>,
+}
+
+#[derive(Serialize)]
+struct StartupFilePayload {
+    name: String,
+    bytes: Vec<u8>,
+    companions: Vec<StartupFileEntry>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct PendingMcpCmd {
     id: String,
@@ -35,13 +48,163 @@ struct McpBridgeState {
 }
 
 const MAX_STARTUP_FILE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_COMPANION_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 const MCP_BIND_ADDR: &str = "127.0.0.1:3847";
+
+const SUPPORTED_3D_EXTENSIONS: &[&str] = &[
+    "tlndr", "glb", "gltf", "obj", "stl", "ply", "fbx", "dae", "3ds", "dxf",
+];
+
+fn is_supported_3d_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| {
+            SUPPORTED_3D_EXTENSIONS
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
+        .unwrap_or(false)
+}
+
+fn collect_obj_companions(obj_path: &std::path::Path, obj_bytes: &[u8]) -> Vec<StartupFileEntry> {
+    let Some(parent_dir) = obj_path.parent() else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(obj_bytes);
+    let mut mtl_names: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.len() > 7 && trimmed[..6].eq_ignore_ascii_case("mtllib") {
+            let rest = trimmed[6..].trim();
+            if !rest.is_empty() {
+                if let Some(fname) = std::path::Path::new(rest).file_name() {
+                    mtl_names.push(fname.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    if mtl_names.is_empty() {
+        if let Some(stem) = obj_path.file_stem() {
+            mtl_names.push(format!("{}.mtl", stem.to_string_lossy()));
+        }
+    }
+
+    let mut companions = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut seen_lower = std::collections::HashSet::new();
+
+    for mtl_name in mtl_names {
+        let mtl_path = parent_dir.join(&mtl_name);
+        if !mtl_path.is_file() {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&mtl_path) else {
+            continue;
+        };
+        if meta.len() == 0 || total_bytes.saturating_add(meta.len()) > MAX_COMPANION_TOTAL_BYTES {
+            continue;
+        }
+        let Ok(mtl_bytes) = std::fs::read(&mtl_path) else {
+            continue;
+        };
+        let lower_key = mtl_name.to_lowercase();
+        if seen_lower.insert(lower_key) {
+            total_bytes = total_bytes.saturating_add(mtl_bytes.len() as u64);
+            let mtl_text = String::from_utf8_lossy(&mtl_bytes).into_owned();
+            companions.push(StartupFileEntry {
+                name: mtl_name,
+                bytes: mtl_bytes,
+            });
+
+            for line in mtl_text.lines() {
+                let trimmed = line.trim();
+                if trimmed.len() > 7 && trimmed[..6].eq_ignore_ascii_case("map_kd") {
+                    let rest = trimmed[6..].trim();
+                    if let Some(tex_fname) = std::path::Path::new(rest).file_name() {
+                        let tex_name = tex_fname.to_string_lossy().into_owned();
+                        let tex_key = tex_name.to_lowercase();
+                        if !seen_lower.insert(tex_key) {
+                            continue;
+                        }
+                        let tex_path = parent_dir.join(&tex_name);
+                        if !tex_path.is_file() {
+                            continue;
+                        }
+                        if let Ok(tmeta) = std::fs::metadata(&tex_path) {
+                            if tmeta.len() > 0
+                                && total_bytes.saturating_add(tmeta.len())
+                                    <= MAX_COMPANION_TOTAL_BYTES
+                            {
+                                if let Ok(tbytes) = std::fs::read(&tex_path) {
+                                    total_bytes =
+                                        total_bytes.saturating_add(tbytes.len() as u64);
+                                    companions.push(StartupFileEntry {
+                                        name: tex_name,
+                                        bytes: tbytes,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    companions
+}
+
+#[tauri::command]
+fn take_startup_file(state: State<'_, StartupFileState>) -> Option<StartupFilePayload> {
+    let maybe_path = {
+        let mut guard = state.path.lock().ok()?;
+        guard.take()
+    }?;
+
+    if !maybe_path.is_file() || !is_supported_3d_path(&maybe_path) {
+        return None;
+    }
+    let meta = std::fs::metadata(&maybe_path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_STARTUP_FILE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&maybe_path).ok()?;
+    let name = maybe_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "model.glb".to_string());
+
+    let companions = if maybe_path
+        .extension()
+        .map(|ext| ext.eq_ignore_ascii_case("obj"))
+        .unwrap_or(false)
+    {
+        collect_obj_companions(&maybe_path, &bytes)
+    } else {
+        Vec::new()
+    };
+
+    Some(StartupFilePayload {
+        name,
+        bytes,
+        companions,
+    })
+}
 
 #[tauri::command]
 fn take_startup_tlndr(state: State<'_, StartupFileState>) -> Option<StartupTlndrPayload> {
     let maybe_path = {
         let mut guard = state.path.lock().ok()?;
-        guard.take()
+        let is_tlndr = guard
+            .as_ref()
+            .and_then(|p| p.extension())
+            .map(|ext| ext.eq_ignore_ascii_case("tlndr"))
+            .unwrap_or(false);
+        if is_tlndr {
+            guard.take()
+        } else {
+            None
+        }
     }?;
 
     if !maybe_path.is_file() {
@@ -60,14 +223,10 @@ fn take_startup_tlndr(state: State<'_, StartupFileState>) -> Option<StartupTlndr
     Some(StartupTlndrPayload { name, bytes })
 }
 
-fn find_startup_tlndr_arg() -> Option<PathBuf> {
+fn find_startup_file_arg() -> Option<PathBuf> {
     for arg in std::env::args_os().skip(1) {
         let candidate = PathBuf::from(arg);
-        let is_tlndr = candidate
-            .extension()
-            .map(|ext| ext.eq_ignore_ascii_case("tlndr"))
-            .unwrap_or(false);
-        if is_tlndr && candidate.is_file() {
+        if is_supported_3d_path(&candidate) && candidate.is_file() {
             return Some(candidate);
         }
     }
@@ -289,13 +448,15 @@ impl Write for BoundedWriter {
 }
 
 #[tauri::command]
-fn tlndr_brotli_decompress(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+fn tlndr_brotli_decompress(bytes: Vec<u8>, max_bytes: Option<usize>) -> Result<Vec<u8>, String> {
     if bytes.is_empty() || bytes.len() > MAX_STARTUP_FILE_BYTES as usize {
         return Err("INVALID_SIZE".to_string());
     }
+    let hard_cap = MAX_STARTUP_FILE_BYTES as usize;
+    let max = max_bytes.map(|n| n.min(hard_cap)).unwrap_or(hard_cap);
     let mut out = BoundedWriter {
         buf: Vec::new(),
-        max: MAX_STARTUP_FILE_BYTES as usize,
+        max,
     };
     brotli::BrotliDecompress(&mut bytes.as_slice(), &mut out)
         .map_err(|e| format!("BROTLI_DECOMPRESS_ERROR:{e}"))?;
@@ -315,13 +476,15 @@ fn tlndr_lzma2_compress(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
 }
 
 #[tauri::command]
-fn tlndr_lzma2_decompress(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+fn tlndr_lzma2_decompress(bytes: Vec<u8>, max_bytes: Option<usize>) -> Result<Vec<u8>, String> {
     if bytes.is_empty() || bytes.len() > MAX_STARTUP_FILE_BYTES as usize {
         return Err("INVALID_SIZE".to_string());
     }
+    let hard_cap = MAX_STARTUP_FILE_BYTES as usize;
+    let max = max_bytes.map(|n| n.min(hard_cap)).unwrap_or(hard_cap);
     let mut out = BoundedWriter {
         buf: Vec::new(),
-        max: MAX_STARTUP_FILE_BYTES as usize,
+        max,
     };
     let mut cursor = std::io::Cursor::new(bytes.as_slice());
     lzma_rs::lzma2_decompress(&mut cursor, &mut out)
@@ -331,7 +494,7 @@ fn tlndr_lzma2_decompress(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let startup_path = find_startup_tlndr_arg();
+    let startup_path = find_startup_file_arg();
     spawn_mcp_http_server();
 
     tauri::Builder::default()
@@ -339,6 +502,7 @@ pub fn run() {
             path: Mutex::new(startup_path),
         })
         .invoke_handler(tauri::generate_handler![
+            take_startup_file,
             take_startup_tlndr,
             tlndr_brotli_compress,
             tlndr_brotli_decompress,
